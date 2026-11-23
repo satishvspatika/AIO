@@ -48,8 +48,9 @@ ALL_FLASH_VARIANTS = {
 # Smallest app slot in the field fleet (units on the Feb 2026 8 MB partition table)
 FLEET_MIN_APP_SLOT = 1441792
 
-# External Release Path
-EXTERNAL_RELEASE_BASE = Path("/Users/satishkripavasan/Documents/Arduino/ESP32_NEW_DESIGN/RELEASE/AIO9_5")
+# External Release Path. 23 Nov 2026: the common release folder next to the projects (Antigravity/RELEASE/AIO9);
+# AIO9_RELEASE_DIR overrides it (e.g. /Users/satishkripavasan/Documents/Arduino/ESP32_NEW_DESIGN/RELEASE/AIO9_5)
+EXTERNAL_RELEASE_BASE = Path(os.environ.get("AIO9_RELEASE_DIR") or (SKETCH_DIR.resolve().parent / "RELEASE" / "AIO9"))
 
 # Colors
 class Colors:
@@ -570,7 +571,7 @@ def main():
         firmware_version = version_match.group(1) if version_match else "UNKNOWN"
         
         # New Dynamic Base Path
-        external_base = Path("/Users/satishkripavasan/Documents/Arduino/ESP32_NEW_DESIGN/RELEASE/AIO9_5") / f"v{firmware_version}"
+        external_base = EXTERNAL_RELEASE_BASE / f"v{firmware_version}"
         
         print_info(f"Copying release-ready binaries to: {external_base}")
         try:
@@ -600,8 +601,9 @@ def main():
                 print_success("Flash files (bootloader/partitions) copied.")
 
             # 3. Copy Version-Specific Release Notes
-            # Notes live in RELEASE/v<ver>/ (root copies were retired 22 Nov 2026)
-            source_notes = SKETCH_DIR / "RELEASE" / f"v{firmware_version}" / f"RELEASE_NOTES_v{firmware_version}.md"
+            # Notes live with the release: <release folder>/v<ver>/RELEASE_NOTES_v<ver>.md (23 Nov 2026; before,
+            # RELEASE/v<ver>/ in this repo, whose releases are now in git history only)
+            source_notes = external_base / f"RELEASE_NOTES_v{firmware_version}.md"
 
             if source_notes.exists():
                 shutil.copy(source_notes, external_base / "RELEASE_NOTES.md")
