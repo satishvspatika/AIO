@@ -1228,6 +1228,7 @@ void set_station_id(const char* new_id, bool wipe) {
 
     if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(10000)) == pdTRUE) {
         if (wipe) {
+            day_cum_wipe(); // v7.02: records wiped with the ID change: the day's total starts at 0
             SPIFFS.remove("/unsent.txt");
             SPIFFS.remove("/unsent_pointer.txt");
             File root = SPIFFS.open("/");

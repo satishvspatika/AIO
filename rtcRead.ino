@@ -182,7 +182,7 @@ void rtcRead(void *pvParameters) {
         // v6.50 Healer Guard: If invalid RTC data persists (>60 bad reads = ~3 mins) and resync attempts fail/cap,
         // trigger Healer reboot to recover hardware/modem cleanly.
         debugln("[RTC] [HEALER] Persistent Invalid RTC data (>60 bad reads). Triggering Healer Reboot...");
-        healer_reboot_in_progress = true;
+        set_healer_reboot(true);
         vTaskDelay(1000 / portTICK_PERIOD_MS);
         ESP.restart();
       }

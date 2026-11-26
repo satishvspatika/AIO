@@ -215,6 +215,16 @@ void prepare_data_and_send() {
   }
 #endif
 
+  // v7.02: the current record must be THIS slot's. When the slot's write was aborted (SPIFFS full,
+  // file lock timeout) the day file's last line is the previous slot's record, and it was sent
+  // stamped with this slot's time below (old values reported as new). 2 = nothing to send now.
+  if (data_mode == eCurrentData && temp_sampleNo != sampleNo) {
+    debugf("[HTTP] Last record in the day file is slot %d, not this slot (%d): not sent as current.\n",
+           temp_sampleNo, sampleNo);
+    success_count = 2;
+    return;
+  }
+
   // v5.77: Timestamp-Redundancy Fix
   // If we are sending the 'Current' met-day record, force the timestamp
   // to be exactly what the scheduler intended (record_hr/min) rather than
@@ -266,6 +276,13 @@ void prepare_data_and_send() {
   // On the next boot, signature.txt is recreated as "0000-00-00,00:00"
   // which causes temp_year=0 after sscanf. Block this slot entirely and
   // show a clear LCD message so the user knows the unit is in fresh-start mode.
+  if (temp_year == 0 && data_mode == eUnsentData) {
+    // v7.02: a backlog line with no date can never be sent: skip it (0 stopped the backlog at
+    // this line in every slot)
+    debugln("[HTTP] Backlog record without a date: skipped.");
+    success_count = 2;
+    return;
+  }
   if (temp_year == 0) {
     debugln(
         "[HTTP] ⚠ Bogus date detected (year=0). Skipping HTTP — fresh "
@@ -1149,7 +1166,10 @@ void send_http_data() {
   data_mode = eCurrentData; // Set the data mode
   prepare_data_and_send();
 
-  if (success_count == 1) { // Success in sending current data ... Continue
+  // v7.02: 2 = this slot has no record to send (its write was aborted): the backlog still goes
+  const bool current_sent = (success_count == 1);
+  if (current_sent || success_count == 2) {
+   if (current_sent) {
     // Update internal persistent markers for 'Last Logged'
     last_recorded_hr = record_hr;
     last_recorded_min = record_min;
@@ -1194,6 +1214,7 @@ void send_http_data() {
       prepare_data_and_send();
       httpSet[http_no] = orig_params; // Restore primary profile
     }
+   } // v7.02: end of if (current_sent)
 
     /*
      * SENDING 8:30 as well as UNSENT DATA IF FILE EXISTS ...
@@ -1394,6 +1415,19 @@ void send_http_data() {
           continue;
         }
 
+        // v7.02: a record cut by a power loss while it was appended, merged with the next one
+        // ("45,2026-11-25,20:146,2026-11-25,20:30,..."): send the whole record at its end.
+        {
+          const size_t L = strlen(gprs_payload);
+          if (!lr_record_ok(gprs_payload, gprs_payload + L, RECORD_COMMAS)) {
+            const char *t = lr_tail_record(gprs_payload, gprs_payload + L, RECORD_COMMAS);
+            if (t && t != gprs_payload) {
+              debugf("[Backlog] Merged line: sending its last whole record: %s\n", t);
+              memmove(gprs_payload, t, strlen(t) + 1);
+            }
+          }
+        }
+
         backlog_processed_count++;
 
         // Set the data mode
@@ -1418,6 +1452,13 @@ void send_http_data() {
           draw_current_page();
           debugf("[Backlog] Record #%d sent OK! Remaining backlog: %d\n",
                  backlog_processed_count, updated_remaining);
+        } else if (success_count == 2) {
+          // v7.02: the line is not a record (cut/garbled in flash). It used to stop the loop
+          // here as if the network had failed, at the same line every slot: the whole backlog
+          // behind it was never sent. Skip it.
+          debugf("[Backlog] Record #%d is not a valid record. Skipping it.\n",
+                 backlog_processed_count);
+          advance_backlog_pointer(next_record_pos, cut_at_fetch);
         } else if (success_count == 3) {
           // v6.56 H-2: The server answered and rejected this record. The current
           // record was accepted this session (the backlog only runs after that), so
@@ -2085,36 +2126,34 @@ void store_current_unsent_data() {
   snap_sampleNo = sampleNo;
   portEXIT_CRITICAL(&syncMux);
 
-  char finalStringBuffer[160] = {0};
-  char last_rec_file[50];
-  snprintf(last_rec_file, sizeof(last_rec_file), "/lastrecorded_%s.txt",
-           station_name);
-
-  // v5.72 Hardened: Mutex Pulse Pattern (M-1)
-  // Take lock briefly only to capture the source data
+  // v7.02: this slot's record is taken from the day file and checked to be THIS slot's. It came
+  // from /lastrecorded_<stn>.txt, written from the scheduler's last formatted line: at the first
+  // slot of a day that is yesterday's 08:30 gap filler (the previous-day fill runs after today's
+  // record), and after an aborted write it is the previous slot's record. That went to the
+  // backlog in place of this slot's record, which never reached the server.
+  char cleanData[160] = {0};
   if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(5000)) == pdTRUE) {
-    File f = SPIFFS.open(last_rec_file, FILE_READ);
+    File f = SPIFFS.open(cur_file, FILE_READ);
     if (f) {
-      size_t readLen =
-          f.readBytes(finalStringBuffer, sizeof(finalStringBuffer) - 1);
-      finalStringBuffer[readLen] = '\0';
+      char buf[256];
+      const size_t fs = f.size(), ra = 3 * (size_t)record_length;
+      const size_t off = fs > ra ? fs - ra : 0;
+      f.seek(off);
+      const int n = f.readBytes(buf, sizeof(buf) - 1);
+      buf[n > 0 ? n : 0] = '\0';
       f.close();
+      if (pick_last_record(buf, off == 0, RECORD_COMMAS) && atoi(buf) == snap_sampleNo) {
+        strncpy(cleanData, buf, sizeof(cleanData) - 1);
+      }
     }
     xSemaphoreGive(fsMutex);
   } else {
     debugln("[SPIFFS] Mutex Timeout on read. Aborting store.");
     return;
   }
-
-  // v6.56: one backlog for every system (FTP removed): the slot's stored CSV line goes
-  // to /unsent.txt. TWS/TWS-RF used to rewrite it into the FTP ";" format for
-  // /ftpunsent.txt, which only reached the server after being moved to /unsent.txt.
-  char cleanData[160] = {0};
-  strncpy(cleanData, finalStringBuffer, sizeof(cleanData) - 1);
   trim_whitespace(cleanData);
-  if (strlen(cleanData) < 20) {
-    strncpy(cleanData, append_text, sizeof(cleanData) - 1);
-    trim_whitespace(cleanData);
+  if (cleanData[0] == '\0') {
+    debugf("[STORE] No record of slot %d in the day file: nothing queued.\n", snap_sampleNo);
   }
 
   snprintf(unsent_file, sizeof(unsent_file), "/unsent.txt");

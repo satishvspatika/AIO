@@ -59,3 +59,7 @@ DEBUG_SESSION_SUMMARY.md
 from_claude
 build_log*
 !RELEASE_NOTES_v*.md
+
+# Bench build output (large; the tests and tools in bench/ are kept)
+bench/work/
+bench/builds/

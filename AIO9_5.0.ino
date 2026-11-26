@@ -51,6 +51,15 @@ volatile bool bearer_recovery_active = false;
 volatile bool gprs_active = false; 
 volatile uint32_t last_activity_time = 0; 
 char last_fw_ver[32] = {0}; 
+// v7.01: the unit name as firmware up to 6.64 writes it in /firmware.doc: the product code before the first
+// '-' ends in '9' there ("TRG9", "TWS9", "TWSRF9", "TWSRP9"); 7.01 calls them "TRGE", "TWSE"... (E: ESP32).
+// firmware.doc keeps the old form, and both sides are compared in it, so neither 6.64 -> 7.01 nor going back
+// to 6.64 is taken for a station type change (the CROSS-FLASH wipe of the records). "TRG8" is not changed.
+static void unit_doc_name(const char *v, char *out, size_t n) {
+  snprintf(out, n, "%s", v);
+  char *dash = strchr(out, '-');
+  if (dash && dash - out >= 4 && dash[-1] == 'E') dash[-1] = '9';
+}
 char chip_id[13] = "";
 
 // v5.66: Core System State (Moved from globals.h)
@@ -283,12 +292,7 @@ RTC_DATA_ATTR int last_unsent_sampleNo = -1; // v5.72: Dedup guard for unsent.tx
 RTC_DATA_ATTR int diag_rejected_count = 0;
 RTC_DATA_ATTR char diag_crash_task[16] = "NONE";
 
-RTC_DATA_ATTR uint32_t total_wind_pulses_32 = 0;
-RTC_DATA_ATTR uint32_t last_sched_wind_pulses_32 = 0;
-RTC_DATA_ATTR uint16_t last_raw_wind_count = 0;
-RTC_DATA_ATTR uint32_t total_rf_pulses_32 = 0;
-RTC_DATA_ATTR uint32_t last_sched_rf_pulses_32 = 0;
-RTC_DATA_ATTR uint16_t last_raw_rf_count = 0;
+// total/last_sched/last_raw wind and rf pulse counts: v7.02, in the ULP word area (globals.h U_KEEP_*)
 
 RTC_DATA_ATTR int diag_ndm_count = 0;
 RTC_DATA_ATTR int diag_ndm_count_prev = 0;
@@ -318,13 +322,12 @@ RTC_DATA_ATTR char cached_server_ip[32] = "";
 RTC_DATA_ATTR char cached_server_domain[64] = "";
 RTC_DATA_ATTR bool dns_fallback_active = false;
 RTC_DATA_ATTR int preferred_ftp_mode = -1;
-RTC_DATA_ATTR bool healer_reboot_in_progress = false;
+// healer_reboot_in_progress: v7.02, ULP word area (globals.h)
 // v6.56 M-1: slots in a row in which nothing reached the server, for any reason (no
 // registration, no bearer, HTTP failures). 96 (24 h) forces one recovery restart.
 RTC_DATA_ATTR int heal_undelivered_slots = 0;
 RTC_DATA_ATTR bool heal_slot_delivered = false;
-RTC_DATA_ATTR char diag_crash_task_rtc[16] = ""; // v5.74: Task name that triggered last stack overflow
-RTC_DATA_ATTR int diag_crash_count = 0;           // v5.74: Consecutive crashes of the same task
+// diag_crash_task_rtc / diag_crash_count (v5.74): v7.02, ULP word area (globals.h)
 RTC_DATA_ATTR bool diag_fw_just_updated = false;
 bool diag_fw_version_changed = false; // v5.87: Gating for UI settings persistence
 RTC_DATA_ATTR bool rtc_daily_sync_done = false;
@@ -337,10 +340,8 @@ RTC_DATA_ATTR int firmwareUpdated = 0;
 RTC_DATA_ATTR int last_processed_sample_idx = -1;
 RTC_DATA_ATTR bool fresh_boot_check_done = false;
 RTC_DATA_ATTR bool apn_saved_this_sim = false;
-RTC_DATA_ATTR float last_valid_temp = 0.0;
-RTC_DATA_ATTR float last_valid_hum = 0.0;
-RTC_DATA_ATTR int last_valid_wd = 0;
-RTC_DATA_ATTR float rtc_daily_cum_rf = 0.0;
+// last_valid_temp / last_valid_hum / last_valid_wd: v7.02, ULP word area (globals.h)
+// rtc_daily_cum_rf: v7.02, keep_state.h (kept with its MET day)
 RTC_DATA_ATTR float rtc_prev_wind_speed_avg = 0.0; // v6.09: Prev Wind Speed Avg cached in RTC memory
 
 RTC_DATA_ATTR int last_recorded_dd = 0;
@@ -377,6 +378,7 @@ ui_data_t ui_data[FLD_COUNT] = {
     {25, "RF RESOLUTION", "0.25", eNumeric},         // 12
     {11, "DELETE DATA?", "YES?", eNumeric},          // 13
     {12, "COPY TO SDCARD?", "YES?", eDisplayOnly},   // 14
+    {32, "SD FW UPDATE", "PRESS SET", eDisplayOnly}, // v7.01
     {13, "GPRS POWER", "0", eLive},                  // 15
 #if USE_NUVOTON_UI == 1
     {29, "MCU POWER", "0", eLive},                   // 16
@@ -555,39 +557,19 @@ void setup() {
   diag_last_reset_reason = (int)rr;
   health_note_boot(); // v6.57: fault/watchdog restarts for the daily report
   
-  // v7.93: Only wipe counters on HARD Power-On (1). 
-  // Preserve on DEEPSLEEP (5) for better testing resilience.
-  // v5.50: Also treat EXT_CPU_RESET (14) and SW_CPU_RESET (12) as fresh starts.
-  // Reason 12 is triggered by 'DELETE DATA' or manually via ESP.restart().
-  // v5.55 SELF-HEALING: Protect metrics during maintenance reboots.
-  // If healer_reboot_in_progress is set, skip wiping counters even on Reason 12.
-  if ((rr == POWERON_RESET || rr == EXT_CPU_RESET) && !healer_reboot_in_progress) {
+  // v7.02: the rain/wind anchors, the last good temperature/humidity/wind direction and the crash and
+  // healer flags are kept in the ULP word area (globals.h U_KEEP_*). They survive every reset that keeps
+  // the ULP counters; they are started afresh on a power-on, and when the words were not written by this
+  // layout (first start of 7.02, or back from an image that does not keep them).
+  const bool keep_ok = keep_state_init((int)rr);
+  if (!keep_ok) {
+    debugf("[BOOT] Restart-safe state started afresh (Reason %d).\n", (int)rr);
+  }
+
+  // v7.93 / v7.02: a fresh start (power-on, external reset) clears the day's RTC copies.
+  if (rr == POWERON_RESET || rr == EXT_CPU_RESET) {
     debugf("[BOOT] Fresh Start (Reason %d). Initializing RTC variables.\n", (int)rr);
-    // v5.60: Time-of-day dependent sensor anchor initialization
-    int boot_hr = 10; // Default to mid-morning if RTC fails
-    if (diag_rtc_battery_ok) {
-      DateTime now = rtc.now();
-      boot_hr = now.hour();
-    }
-
-    if (boot_hr >= 0 && boot_hr < 6) { // Night
-      last_valid_temp = 18.0; last_valid_hum = 90.0;
-    } else if (boot_hr >= 6 && boot_hr < 12) { // Morning
-      last_valid_temp = 21.0; last_valid_hum = 78.0;
-    } else if (boot_hr >= 12 && boot_hr < 18) { // Afternoon
-      last_valid_temp = 24.5; last_valid_hum = 69.0;
-    } else { // Evening
-      last_valid_temp = 20.0; last_valid_hum = 86.0;
-    }
-    
-    if (last_valid_wd < 0 || last_valid_wd >= 360)
-      last_valid_wd = 0;
-    rtc_daily_cum_rf = 0.0;
-
-    total_wind_pulses_32 = 0;
-    last_sched_wind_pulses_32 = 0;
-    total_rf_pulses_32 = 0;
-    last_sched_rf_pulses_32 = 0;
+    // v7.02: the kept day total is not cleared here (it is keyed to its day, keep_state.h)
 
     // v5.50 Bug#10 Fix: Reset diagnostic counters on DELETE DATA (SW_CPU_RESET)
     // so they don't carry stale values into fresh logs (explains netcount=42 issue)
@@ -778,7 +760,7 @@ void setup() {
     else { last_valid_temp = 20.0; last_valid_hum = 86.0; }
 
     last_valid_wd = 0;
-    rtc_daily_cum_rf = 0.0;
+    // v7.02: the kept day total stays (keyed to its day): a version change must not restart the day
   }
   prefs.end();
 
@@ -1051,7 +1033,7 @@ void setup() {
     http_no = 0;
   } else if ((strstr(UNIT, "KSNDMC_TRG") && (SYSTEM == 0))) {
     strcpy(universalNumber, "9980945474");
-    snprintf(UNIT_VER, sizeof(UNIT_VER), "TRG9-DMC-%s%s", FIRMWARE_VERSION, UI_SUFFIX);
+    snprintf(UNIT_VER, sizeof(UNIT_VER), "TRGE-DMC-%s%s", FIRMWARE_VERSION, UI_SUFFIX);
     strcpy(NETWORK, "KSNDMC");
     strcpy(STATION_TYPE, "TRG");
     debug("[BOOT] Unit: ");
@@ -1063,7 +1045,7 @@ void setup() {
     http_no = 1;
   } else if ((strstr(UNIT, "BIHAR_TRG") && (SYSTEM == 0))) {
     strcpy(universalNumber, "9980945474"); // v6.56b: as the LPC Bihar unit (production number, user 2026-11-09)
-    snprintf(UNIT_VER, sizeof(UNIT_VER), "TRG9-BIH-%s%s", FIRMWARE_VERSION, UI_SUFFIX);
+    snprintf(UNIT_VER, sizeof(UNIT_VER), "TRGE-BIH-%s%s", FIRMWARE_VERSION, UI_SUFFIX);
     strcpy(NETWORK, "DES-BIH");
     strcpy(STATION_TYPE, "TRG");
     debug("[BOOT] Unit: ");
@@ -1075,7 +1057,7 @@ void setup() {
     http_no = 2;
   } else if ((strstr(UNIT, "BIHAR_TEST") && (SYSTEM == 0))) {
     strcpy(universalNumber, "9741391102");
-    snprintf(UNIT_VER, sizeof(UNIT_VER), "TRG9-BIH-%s%s", FIRMWARE_VERSION, UI_SUFFIX);
+    snprintf(UNIT_VER, sizeof(UNIT_VER), "TRGE-BIH-%s%s", FIRMWARE_VERSION, UI_SUFFIX);
     strcpy(NETWORK, "DES-BIH");
     strcpy(STATION_TYPE, "TRG");
     debug("[BOOT] Unit: ");
@@ -1088,9 +1070,9 @@ void setup() {
   } else if ((strstr(UNIT, "KSNDMC_TWS") && (SYSTEM == 1))) {
     strcpy(universalNumber, "9980945474");
     if (strstr(UNIT, "-AP")) {
-      snprintf(UNIT_VER, sizeof(UNIT_VER), "TWS9-AP-DMC-%s%s", FIRMWARE_VERSION, UI_SUFFIX);
+      snprintf(UNIT_VER, sizeof(UNIT_VER), "TWSE-AP-DMC-%s%s", FIRMWARE_VERSION, UI_SUFFIX);
     } else {
-      snprintf(UNIT_VER, sizeof(UNIT_VER), "TWS9-DMC-%s%s", FIRMWARE_VERSION, UI_SUFFIX);
+      snprintf(UNIT_VER, sizeof(UNIT_VER), "TWSE-DMC-%s%s", FIRMWARE_VERSION, UI_SUFFIX);
     }
     strcpy(NETWORK, "KSNDMC");
     strcpy(STATION_TYPE, "TWS");
@@ -1103,7 +1085,7 @@ void setup() {
     http_no = 6; // 6 (KSNDMC TWS)
   } else if ((strstr(UNIT, "KSNDMC_ADDON") && (SYSTEM == 2))) {
     strcpy(universalNumber, "9980945474");
-    snprintf(UNIT_VER, sizeof(UNIT_VER), "TWSRF9-DMC-%s%s", FIRMWARE_VERSION, UI_SUFFIX);
+    snprintf(UNIT_VER, sizeof(UNIT_VER), "TWSRFE-DMC-%s%s", FIRMWARE_VERSION, UI_SUFFIX);
     strcpy(NETWORK, "KSNDMC");
     strcpy(STATION_TYPE, "TWS-RF");
     debug("[BOOT] Unit: ");
@@ -1115,7 +1097,7 @@ void setup() {
     http_no = 7; // 7 (KSNDMC ADDON)
   } else if (((strstr(UNIT, "SPATIKA_GEN") || strstr(UNIT, "SPATIKA_TRG")) && (SYSTEM == 0))) {
     strcpy(universalNumber, "9980945474"); //"9980945474"); // Universal number
-    snprintf(UNIT_VER, sizeof(UNIT_VER), "TRG9-GEN-%s%s", FIRMWARE_VERSION, UI_SUFFIX);
+    snprintf(UNIT_VER, sizeof(UNIT_VER), "TRGE-GEN-%s%s", FIRMWARE_VERSION, UI_SUFFIX);
     strcpy(NETWORK, "SPATIKA");
     strcpy(STATION_TYPE, "TRG");
     debug("[BOOT] Unit: ");
@@ -1127,7 +1109,7 @@ void setup() {
     http_no = 6; // 6 (SPATIKA GEN TRG - index 6 confirmed)
   } else if (((strstr(UNIT, "SPATIKA_GEN") || strstr(UNIT, "SPATIKA_TWS")) && (SYSTEM == 1))) {
     strcpy(universalNumber, "9980945474");
-    snprintf(UNIT_VER, sizeof(UNIT_VER), "TWS9-GEN-%s%s", FIRMWARE_VERSION, UI_SUFFIX);
+    snprintf(UNIT_VER, sizeof(UNIT_VER), "TWSE-GEN-%s%s", FIRMWARE_VERSION, UI_SUFFIX);
     strcpy(NETWORK, "SPATIKA");
     strcpy(STATION_TYPE, "TWS");
     debug("[BOOT] Unit: ");
@@ -1139,7 +1121,7 @@ void setup() {
     http_no = 8; // 8 (SPATIKA TWS)
   } else if (((strstr(UNIT, "SPATIKA_GEN") || strstr(UNIT, "SPATIKA_ADDON")) && (SYSTEM == 2))) { // EMPRII
     strcpy(universalNumber, "9980945474"); //"9980945474"); // Universal number
-    snprintf(UNIT_VER, sizeof(UNIT_VER), "TWSRF9-GEN-%s%s", FIRMWARE_VERSION, UI_SUFFIX);
+    snprintf(UNIT_VER, sizeof(UNIT_VER), "TWSRFE-GEN-%s%s", FIRMWARE_VERSION, UI_SUFFIX);
     strcpy(NETWORK, "SPATIKA");
     strcpy(STATION_TYPE, "TWS-RF");
     debug("[BOOT] Unit: ");
@@ -1151,7 +1133,7 @@ void setup() {
     http_no = 10; // 10 (SPATIKA GEN TWS-RF)
   } else if (((strstr(UNIT, "SPATIKA_GEN") || strstr(UNIT, "SPATIKA_TWSRP")) && (SYSTEM == 3))) {
     strcpy(universalNumber, "9980945474");
-    snprintf(UNIT_VER, sizeof(UNIT_VER), "TWSRP9-GEN-%s%s", FIRMWARE_VERSION, UI_SUFFIX);
+    snprintf(UNIT_VER, sizeof(UNIT_VER), "TWSRPE-GEN-%s%s", FIRMWARE_VERSION, UI_SUFFIX);
     strcpy(NETWORK, "SPATIKA");
     strcpy(STATION_TYPE, "TWSRP");
     debug("[BOOT] Unit: ");
@@ -1256,7 +1238,10 @@ void setup() {
       strncpy(last_fw_ver, temp_buf, sizeof(last_fw_ver)-1);
       verTemp.close();
     }
-    if (strcmp(UNIT_VER, last_fw_ver)) {
+    char unit_doc[32], last_doc[32];
+    unit_doc_name(UNIT_VER, unit_doc, sizeof(unit_doc));
+    unit_doc_name(last_fw_ver, last_doc, sizeof(last_doc));
+    if (strcmp(unit_doc, last_doc)) {
       debugf("[BOOT] Firmware in SPIFFS: %s\n", last_fw_ver);
       debugf("[BOOT] Current binary: %s\n", UNIT_VER);
       debugln("Updating firmware.doc to current version ...");
@@ -1265,20 +1250,21 @@ void setup() {
       if (!verTemp1) {
         debugln("Failed to open firmware.doc for writing");
       } else { // v7.67: Guard null deref
-        verTemp1.print(UNIT_VER);
+        verTemp1.print(unit_doc);   // v7.01: in the form 6.64 and older read (unit_doc_name)
         verTemp1.close();
       }
       debug("Firmware ver stored in SPIFFS is ");
-      debugln(UNIT_VER);
+      debugln(unit_doc);
       
       // v5.67: Differentiate between a simple OTA patch (TRG -> TRG) and a cross-architecture flash (TWS -> TRG)
-      const char *p1 = strchr(UNIT_VER, '-');
-      const char *p2 = strchr(last_fw_ver, '-');
+      // v7.01: on the old-form names, so TRG9 (6.64) and TRGE (7.01) are the same type
+      const char *p1 = strchr(unit_doc, '-');
+      const char *p2 = strchr(last_doc, '-');
       bool isCrossFlash = true;
       if (p1 && p2) {
-          int len1 = p1 - UNIT_VER;
-          int len2 = p2 - last_fw_ver;
-          if (len1 == len2 && strncmp(UNIT_VER, last_fw_ver, len1) == 0) {
+          int len1 = p1 - unit_doc;
+          int len2 = p2 - last_doc;
+          if (len1 == len2 && strncmp(unit_doc, last_doc, len1) == 0) {
               isCrossFlash = false;
           }
       }
@@ -1310,6 +1296,7 @@ void setup() {
           }
           root.close();
           debugln("[OTA] Wipe complete.");
+          day_cum_wipe(); // v7.02: station type changed, records wiped: the day's total starts at 0
           // v6.56: the rain/wind counters are reset only with a cross-flash (their meaning
           // changes with the station type). A same-type update (OTA or SD) keeps them: the
           // restart is warm and the counters stay valid, and resetting them lost the tips
@@ -1340,7 +1327,9 @@ void setup() {
     debugln("firmware.doc not found, creating default...");
     File verTemp1 = SPIFFS.open("/firmware.doc", FILE_WRITE);
     if (verTemp1) {
-      verTemp1.print(UNIT_VER);
+      char unit_doc[32];
+      unit_doc_name(UNIT_VER, unit_doc, sizeof(unit_doc));   // v7.01: the form 6.64 and older read
+      verTemp1.print(unit_doc);
       verTemp1.close();
     }
   }
@@ -1382,7 +1371,9 @@ void setup() {
           debugln("Update finished!");
           File firm = SPIFFS.open("/firmware.doc", FILE_WRITE);
           if (firm) {
-            firm.print(UNIT_VER);
+            char unit_doc[32];
+            unit_doc_name(UNIT_VER, unit_doc, sizeof(unit_doc));   // v7.01: the form 6.64 and older read
+            firm.print(unit_doc);
             firm.close();
           }
           diag_fw_just_updated = true;
@@ -1436,6 +1427,7 @@ void setup() {
         }
 
         delay(500); // TRG8-3.0.5g reduced from 2secs to 500ms
+        if (diag_fw_just_updated) keep_state_invalidate();   // v7.02: another image boots next
         ESP.restart();
       }
     }
@@ -1495,6 +1487,7 @@ void setup() {
     // can be a huge spurious number (treated as noise, but cleaner to prevent).
     last_raw_rf_count = 0;
     last_sched_rf_pulses_32 = total_rf_pulses_32;
+    day_cum_wipe(); // v7.02: resolution changed, today's file deleted: the day's total starts at 0
     debugln("Cleanup complete. Starting fresh.");
   }
   // If the same task caused a stack overflow 3+ consecutive times (persisted in RTC RAM),
@@ -1535,15 +1528,35 @@ void setup() {
   // v7.94: FINAL HARDWARE ANCHOR
   // We MUST anchor the 'last_raw' counters to the CURRENT hardware state
   // AFTER any ULP code loads or version-based resets.
-  // Only do this on COLD POWERON_RESET to prevent wiping accumulated pulses on soft reboot!
-  if (rr == POWERON_RESET && !healer_reboot_in_progress) {
+  // v7.02: the anchors are kept next to the ULP counters (globals.h U_KEEP_*), so a restart of any kind
+  // (ESP.restart on SIM ERROR / no registration / healer, crash, watchdog, brownout, OTA or SD install)
+  // goes on from the last slot: no tip is counted twice and none is lost. Before 7.02 they were
+  // RTC_DATA_ATTR, which the bootloader reloads as 0 on every reset but a deep-sleep wake, while the
+  // counters keep every tip since power-on: the next slot added all of them again (seen 25/11/2026 on
+  // 001992 +6 mm and 001982 +5.5 mm every 3 h with the SIM out). Re-anchored to the hardware only when
+  // the kept words are not valid (power-on, first start of 7.02, back from another image) or not sane.
+  bool anchor_now = !keep_ok;
+#if (SYSTEM == 0) || (SYSTEM == 2) || (SYSTEM == 3)
+  if (!anchor_now) {
+    const uint32_t pending_rf = keep_rf_pending(rf_count.val);
+    if (pending_rf > 5000) {   // the slot noise cap: not tips
+      debugf("[BOOT] [WARN] Kept rain anchor not sane (%lu tips pending). Re-anchoring.\n",
+             (unsigned long)pending_rf);
+      anchor_now = true;
+    }
+  }
+#endif
+  if (anchor_now) {
+    total_wind_pulses_32 = 0;
+    last_sched_wind_pulses_32 = 0;
+    total_rf_pulses_32 = 0;
+    last_sched_rf_pulses_32 = 0;
     last_raw_wind_count = wind_count.val;
     last_raw_rf_count = rf_count.val;
-    last_sched_wind_pulses_32 = total_wind_pulses_32;
-    last_sched_rf_pulses_32 = total_rf_pulses_32;
     debugf2("[BOOT] ULP Anchors Synced: Wind=%u, Rain=%u\n", last_raw_wind_count, last_raw_rf_count);
   } else {
-    debugf2("[BOOT] Preserved ULP Anchors during warm boot. Wind=%u, Rain=%u\n", last_raw_wind_count, last_raw_rf_count);
+    debugf2("[BOOT] Kept ULP Anchors (reason %d). Wind=%u, Rain=%u, tips since last slot=%u\n", (int)rr,
+            last_raw_wind_count, last_raw_rf_count, (unsigned)(uint16_t)(rf_count.val - last_raw_rf_count));
   }
 
   xTaskCreatePinnedToCore(rtcRead, "rtcReadTask", 8192, NULL, 2, &rtcRead_h,
@@ -1651,7 +1664,7 @@ void setup() {
 
   // Final cleanup of boot flags
   if (healer_reboot_in_progress) {
-      healer_reboot_in_progress = false;
+      set_healer_reboot(false);
   }
 
   // Pet the watchdog one last time during setup
@@ -1661,86 +1674,7 @@ void setup() {
 volatile bool sd_ota_lcd_active = false;
 static int last_lcd_percent = -1;
 
-int ota_sd_file_ui(File &f, const char *sd_ver);   // ota_esp.ino (v6.62)
-
-// v6.62: two lines on the LCD during the boot-time SD firmware check, the same way the SD update shows
-// its progress. sd_ota_lcd_active keeps the keypad task off the LCD; the caller clears it.
-static void sd_fw_lcd_message(const char *l1, const char *l2) {
-  sd_ota_lcd_active = true;
-  digitalWrite(32, HIGH);   // LCD 5V rail on
-  vTaskDelay(100 / portTICK_PERIOD_MS);
-#if USE_NUVOTON_UI == 1
-  Serial1.begin(9600, SERIAL_8N1, 14, 4);
-  vTaskDelay(300 / portTICK_PERIOD_MS);
-  lcd.backlight();
-  lcd.clear();
-  vTaskDelay(10 / portTICK_PERIOD_MS);
-  lcd.setCursor(0, 0);
-  lcd.print(l1);
-  lcd.setCursor(0, 1);
-  lcd.print(l2);
-#else
-  if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(2000)) == pdTRUE) {
-    uint8_t target_addr = LCD_I2C_ADDR;
-    Wire.beginTransmission(target_addr);
-    if (Wire.endTransmission() != 0) {
-      uint8_t alt_addr = (target_addr == 0x27) ? 0x3F : 0x27;
-      Wire.beginTransmission(alt_addr);
-      if (Wire.endTransmission() == 0) target_addr = alt_addr;
-    }
-    lcd = LiquidCrystal_I2C(target_addr, 16, 2);
-    lcd.init();
-    lcd.display();
-    lcd.backlight();
-    lcd.clear();
-    lcd.setCursor(0, 0);
-    lcd.print(l1);
-    lcd.setCursor(0, 1);
-    lcd.print(l2);
-    xSemaphoreGive(i2cMutex);
-  }
-#endif
-}
-
-
-// v6.63: one line of a small SPIFFS text file into buf ("" if missing)
-static void sd_read_spiffs_line(const char *path, char *buf, size_t n) {
-  buf[0] = '\0';
-  if (!SPIFFS.exists(path)) return;
-  File f = SPIFFS.open(path, FILE_READ);
-  if (!f) return;
-  int r = f.readBytesUntil('\n', buf, n - 1);
-  buf[r] = '\0';
-  trim_whitespace(buf);
-  f.close();
-}
-
-// v6.63: true when a card's fw_version.txt names the firmware this unit runs, as a whole name:
-// "TRG9-DMC-6.63-N" (UNIT_VER), "TRG9-DMC-6.63" (no display suffix), "6.63", "v6.63" or "6.63-N".
-// Up to 6.62 the version was looked for anywhere in the name, so a 6.56 unit skipped a "6.56b" card.
-static bool sd_ver_is_running(const char *v) {
-  if ((v[0] == 'v' || v[0] == 'V') && isdigit((unsigned char)v[1])) v++;
-  if (v[0] == '\0') return false;
-  if (strcasecmp(v, UNIT_VER) == 0 || strcasecmp(v, FIRMWARE_VERSION) == 0) return true;
-  char t[72];
-  snprintf(t, sizeof(t), "%s%s", v, UI_SUFFIX);                  // "TRG9-DMC-6.63" + "-N"
-  if (strcasecmp(t, UNIT_VER) == 0) return true;
-  snprintf(t, sizeof(t), "%s%s", FIRMWARE_VERSION, UI_SUFFIX);   // bare "6.63-N"
-  return strcasecmp(v, t) == 0;
-}
-
-// v6.63: an image by the first 4 bytes of its ELF SHA-256 (the same ID the office OTA uses)
-static uint32_t sd_desc_id(const esp_app_desc_t *d) {
-  return ((uint32_t)d->app_elf_sha256[0] << 24) | ((uint32_t)d->app_elf_sha256[1] << 16) |
-         ((uint32_t)d->app_elf_sha256[2] << 8) | d->app_elf_sha256[3];
-}
-static uint32_t sd_running_image_id() { return sd_desc_id(esp_app_get_description()); }
-static uint32_t sd_boot_image_id() {   // the image just written, once Update.end() has set it to boot
-  esp_app_desc_t d;
-  const esp_partition_t *p = esp_ota_get_boot_partition();
-  if (p == NULL || esp_ota_get_partition_description(p, &d) != ESP_OK) return 0;
-  return sd_desc_id(&d);
-}
+// v7.01: the SD card firmware update is in sd_fw_update.ino (keypad SD FW UPDATE only)
 
 void progressCallBack(size_t currSize, size_t totalSize) {
   debugf2("CALLBACK:  Update process at %d of %d bytes...\n", currSize,
@@ -1894,6 +1828,21 @@ void initialize_hw() {
         SPIFFS.rename("/signature.tmp", "/signature.txt");
         debugln("[FS] Recovered stranded signature.tmp");
     }
+    // v7.02: a backlog trim (pruneFile) cut by a power loss between deleting /unsent.txt and
+    // renaming its trimmed copy. Recovered here, before anything appends: the scheduler creates
+    // a new /unsent.txt first and the copy (the real backlog) was then orphaned for good, and
+    // the old pointer made the new file look fully sent. The copy is complete once the
+    // original is gone; if both exist the original is intact.
+    if (SPIFFS.exists("/unsent.txt.ptr")) {
+      if (!SPIFFS.exists("/unsent.txt")) {
+        if (SPIFFS.rename("/unsent.txt.ptr", "/unsent.txt")) {
+          save_unsent_pointer_locked(0);   // the trimmed copy starts at the first unsent record
+          debugln("[FS] Recovered the backlog from an interrupted trim");
+        }
+      } else {
+        SPIFFS.remove("/unsent.txt.ptr");
+      }
+    }
 
     // v5.80: Trim Recovery (Adoption of stranded data after power-cut)
     if (!SPIFFS.exists("/unsent.txt") && SPIFFS.exists("/trim.tmp")) {
@@ -2011,292 +1960,12 @@ void initialize_hw() {
 
   debugln("[BOOT] Hardware Initialized.");
 
-  // Case-insensitive binary filename check
-  const char* bin_path = NULL;
-  if (sd_card_ok) {
-    if (SD.exists("/firmware.bin")) bin_path = "/firmware.bin";
-    else if (SD.exists("/FIRMWARE.BIN")) bin_path = "/FIRMWARE.BIN";
-    else if (SD.exists("/Firmware.bin")) bin_path = "/Firmware.bin";
+  // v7.01 (24 Nov 2026): firmware on the SD card is installed only from the keypad (SD FW UPDATE, then
+  // SET to confirm), as on the LPC units. Up to 6.64 the card was checked at every start, including each
+  // 15-minute wake, so a firmware.bin left on the logging card could undo an OTA update by itself.
+  if (sd_card_ok && (SD.exists("/firmware.bin") || SD.exists("/FIRMWARE.BIN") || SD.exists("/Firmware.bin"))) {
+    debugln("[SD] firmware.bin on the card: installed only from the keypad (SD FW UPDATE).");
   }
-
-  if (sd_card_ok && bin_path != NULL) {
-    bool needUpdate = false;
-    char sd_ver[64] = {0};
-    char sd_md5[64] = {0};
-
-    // Read fw_version.txt if present (for logging/metadata)
-    const char* ver_path = NULL;
-    if (SD.exists("/fw_version.txt")) ver_path = "/fw_version.txt";
-    else if (SD.exists("/FW_VERSION.TXT")) ver_path = "/FW_VERSION.TXT";
-
-    if (ver_path != NULL) {
-      File vFile = SD.open(ver_path, FILE_READ);
-      if (vFile) {
-        int r = vFile.readBytesUntil('\n', sd_ver, sizeof(sd_ver) - 1);
-        sd_ver[r] = '\0';
-        trim_whitespace(sd_ver);
-        vFile.close();
-      }
-    }
-
-    // 1. Read stored MD5 and stored Version from SPIFFS first (Fast Check)
-    char stored_md5[64] = {0};
-    char stored_ver[64] = {0};
-    if (SPIFFS.exists("/sd_fw_md5.txt")) {
-      File md5File = SPIFFS.open("/sd_fw_md5.txt", FILE_READ);
-      if (md5File) {
-        int r3 = md5File.readBytesUntil('\n', stored_md5, sizeof(stored_md5) - 1);
-        stored_md5[r3] = '\0';
-        trim_whitespace(stored_md5);
-        md5File.close();
-      }
-    }
-    if (SPIFFS.exists("/sd_fw_ver.txt")) {
-      File verFile = SPIFFS.open("/sd_fw_ver.txt", FILE_READ);
-      if (verFile) {
-        int r4 = verFile.readBytesUntil('\n', stored_ver, sizeof(stored_ver) - 1);
-        stored_ver[r4] = '\0';
-        trim_whitespace(stored_ver);
-        verFile.close();
-      }
-    }
-
-    // v6.63: whole-name version match (sd_ver_is_running)
-    // Skips are said on the LCD at power-on only: a card left in the unit must not hold up every key wake
-    const bool power_on = (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_UNDEFINED);
-    bool same_file_again = false;   // the stored MD5 matches, but the unit runs other firmware now
-    char stored_img[16] = {0};
-
-    if (sd_ver_is_running(sd_ver)) {
-      debugf("[OTA] SD version '%s' matches active unit '%s'. Skipping update.\n", sd_ver, UNIT_VER);
-      needUpdate = false;
-      // SD binary preserved so same SD card can update multiple boards.
-      if (power_on) {
-        sd_fw_lcd_message("SD FW SKIPPED:  ", "SAME VERSION    ");
-        delay(2000);
-        sd_ota_lcd_active = false;
-      }
-    } else {
-      // Version differs or unknown: Calculate MD5 hash of firmware.bin on SD card to confirm
-      File firmware = SD.open(bin_path, FILE_READ);
-      if (firmware) {
-        MD5Builder md5;
-        md5.begin();
-        md5.addStream(firmware, firmware.size());
-        md5.calculate();
-        strncpy(sd_md5, md5.toString().c_str(), sizeof(sd_md5) - 1);
-        sd_md5[sizeof(sd_md5) - 1] = '\0';
-        firmware.close();
-      }
-
-      debugf("[OTA] SD File: %s | SD MD5: %s | Stored MD5: %s | SD Ver: '%s' | Active Unit: '%s'\n",
-             bin_path, sd_md5, stored_md5, sd_ver, UNIT_VER);
-
-      if (strlen(sd_md5) > 0 && strcasecmp(sd_md5, stored_md5) == 0) {
-        // v6.63: this file was installed from a card before. Believe it only while the unit still runs that
-        // image: a USB flash since then keeps SPIFFS, and up to 6.62 such a unit ignored the card for good.
-        // /sd_fw_img.txt holds the installed image ID; "R" after it means it was already installed a second
-        // time, so an image that does not stay (rolled back) is not written again at every boot.
-        bool installed;
-        bool retried = false, runs = false;
-        sd_read_spiffs_line("/sd_fw_img.txt", stored_img, sizeof(stored_img));
-        if (stored_img[0] != '\0') {
-          runs = (strtoul(stored_img, NULL, 16) == sd_running_image_id());
-          retried = (strchr(stored_img, 'R') != NULL);
-          installed = runs || retried;
-          if (runs && retried) {   // it did stay: clear the mark
-            File iw = SPIFFS.open("/sd_fw_img.txt", FILE_WRITE);
-            if (iw) { iw.printf("%08lX", (unsigned long)sd_running_image_id()); iw.close(); }
-          }
-        } else {
-          // installed by 6.62 or older: only that card's fw_version.txt is known
-          installed = (stored_ver[0] == '\0') || sd_ver_is_running(stored_ver);
-        }
-        if (installed) {
-          debugln("[OTA] Binary MD5 matches stored hash. Firmware already installed. Skipping update.");
-          needUpdate = false;
-          // SD binary preserved for multi-unit SD card updates.
-          if (power_on) {
-            sd_fw_lcd_message("SD FW SKIPPED:  ", (retried && !runs) ? "TRIED TWICE     " : "ALREADY INSTALLD");
-            delay(2000);
-            sd_ota_lcd_active = false;
-          }
-        } else {
-          debugf("[OTA] SD firmware was installed before, but this unit now runs '%s': installing it again.\n", UNIT_VER);
-          needUpdate = true;
-          same_file_again = true;
-        }
-      } else {
-        debugf("[OTA] New firmware detected (SD: '%s' vs Active Unit: '%s'). Proceeding with update...\n", sd_ver, UNIT_VER);
-        needUpdate = true;
-      }
-    }
-
-    // v6.62: an SD card may change the station type, never the display hardware (Nuvoton/Matrix).
-    // A refused file is remembered by its MD5, so a wrong card left in the unit is not read again
-    // at every wake; the LCD still says why when the unit is powered on or woken by a key.
-    if (needUpdate) {
-      char refused_md5[64] = {0};
-      if (SPIFFS.exists("/sd_fw_refused.txt")) {
-        File rf = SPIFFS.open("/sd_fw_refused.txt", FILE_READ);
-        if (rf) {
-          int r5 = rf.readBytesUntil('\n', refused_md5, sizeof(refused_md5) - 1);
-          refused_md5[r5] = '\0';
-          trim_whitespace(refused_md5);
-          rf.close();
-        }
-      }
-      int file_ui = -2;   // -2: not read (the same file was refused before)
-      if (strlen(sd_md5) > 0 && strcasecmp(sd_md5, refused_md5) == 0) {
-        debugln("[OTA] SD firmware was refused before (other display hardware): skipped.");
-      } else {
-        File tf = SD.open(bin_path, FILE_READ);
-        file_ui = tf ? ota_sd_file_ui(tf, sd_ver) : -1;
-        if (tf) tf.close();
-      }
-      if (file_ui != USE_NUVOTON_UI) {
-        needUpdate = false;
-        if (file_ui != -2) {
-          debugf("[OTA] SD firmware '%s' is for %s, this unit is %s: refused.\n", sd_ver,
-                 file_ui == 1 ? "a Nuvoton display" : (file_ui == 0 ? "a Matrix display" : "unknown hardware"),
-                 USE_NUVOTON_UI ? "Nuvoton" : "Matrix");
-          if (strlen(sd_md5) > 0) {
-            File rw = SPIFFS.open("/sd_fw_refused.txt", FILE_WRITE);
-            if (rw) {
-              rw.print(sd_md5);
-              rw.close();
-            }
-          }
-        }
-        if (esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_TIMER) {
-          sd_fw_lcd_message("SD FW REFUSED:  ", "OTHER HARDWARE  ");
-          delay(3000);
-          sd_ota_lcd_active = false;
-        }
-      }
-    }
-
-    if (needUpdate) {
-          File firmware = SD.open(bin_path, FILE_READ);
-          if (firmware) {
-            debugln("Starting Firmware Update...");
-            sd_ota_lcd_active = true;
-            last_lcd_percent = -1;
-
-            digitalWrite(32, HIGH); // Ensure LCD 5V power rail is ON
-            vTaskDelay(100 / portTICK_PERIOD_MS);
-#if USE_NUVOTON_UI == 1
-            Serial1.begin(9600, SERIAL_8N1, 14, 4);
-            vTaskDelay(300 / portTICK_PERIOD_MS);
-            lcd.backlight();
-            lcd.clear();
-            vTaskDelay(10 / portTICK_PERIOD_MS);
-            lcd.setCursor(0, 0);
-            lcd.print("SD FW UPDATING..");
-            lcd.setCursor(0, 1);
-            lcd.print("PROGRESS:   0%  ");
-#else
-            if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(2000)) == pdTRUE) {
-              uint8_t target_addr = LCD_I2C_ADDR;
-              Wire.beginTransmission(target_addr);
-              if (Wire.endTransmission() != 0) {
-                uint8_t alt_addr = (target_addr == 0x27) ? 0x3F : 0x27;
-                Wire.beginTransmission(alt_addr);
-                if (Wire.endTransmission() == 0) {
-                  target_addr = alt_addr;
-                }
-              }
-              lcd = LiquidCrystal_I2C(target_addr, 16, 2);
-              lcd.init();
-              lcd.display();
-              lcd.backlight();
-              lcd.clear();
-              lcd.setCursor(0, 0);
-              lcd.print("SD FW UPDATING..");
-              lcd.setCursor(0, 1);
-              lcd.print("PROGRESS:   0%  ");
-              xSemaphoreGive(i2cMutex);
-            }
-#endif
-
-            Update.onProgress(progressCallBack);
-            if (Update.begin(firmware.size(), U_FLASH)) {
-              Update.writeStream(firmware);
-              if (Update.end()) {
-                debugln("Update finished! Storing MD5+Version and restarting...");
-#if USE_NUVOTON_UI == 1
-                lcd.clear();
-                lcd.setCursor(0, 0);
-                lcd.print("SD FW SUCCESS!  ");
-                lcd.setCursor(0, 1);
-                lcd.print("REBOOTING...    ");
-#else
-                if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(2000)) == pdTRUE) {
-                  lcd.clear();
-                  lcd.setCursor(0, 0);
-                  lcd.print("SD FW SUCCESS!  ");
-                  lcd.setCursor(0, 1);
-                  lcd.print("REBOOTING...    ");
-                  xSemaphoreGive(i2cMutex);
-                }
-#endif
-                diag_fw_just_updated = true;
-                // Store MD5 so next boot skips if binary unchanged
-                File md5Write = SPIFFS.open("/sd_fw_md5.txt", FILE_WRITE);
-                if (md5Write) {
-                  md5Write.print(sd_md5);
-                  md5Write.close();
-                }
-                File verWrite = SPIFFS.open("/sd_fw_ver.txt", FILE_WRITE);
-                if (verWrite) {
-                  verWrite.print(sd_ver);
-                  verWrite.close();
-                }
-                // v6.63: and the image it is, to tell later whether the unit still runs it
-                File imgWrite = SPIFFS.open("/sd_fw_img.txt", FILE_WRITE);
-                if (imgWrite) {
-                  imgWrite.printf("%08lX%s", (unsigned long)sd_boot_image_id(), same_file_again ? "R" : "");
-                  imgWrite.close();
-                }
-
-                // Close SD handle. Binary preserved on SD card for multi-unit deployment.
-                firmware.close();
-                debugln("[OTA] SD Update Successful. Stored MD5/Version in SPIFFS to prevent re-flashing.");
-                delay(2000);
-                ESP.restart();
-                delay(2000);
-                ESP.restart();
-              } else {
-                debugf("Update failed! Error: %s\n", Update.errorString());
-#if USE_NUVOTON_UI == 1
-                lcd.clear();
-                lcd.setCursor(0, 0);
-                lcd.print("SD FW FAILED!   ");
-                lcd.setCursor(0, 1);
-                lcd.print("CHECK BINARY    ");
-#else
-                if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(2000)) == pdTRUE) {
-                  lcd.clear();
-                  lcd.setCursor(0, 0);
-                  lcd.print("SD FW FAILED!   ");
-                  lcd.setCursor(0, 1);
-                  lcd.print("CHECK BINARY    ");
-                  xSemaphoreGive(i2cMutex);
-                }
-#endif
-                delay(3000);
-              }
-            } else {
-              // v6.63: said on the LCD (up to 6.62 it stayed at "PROGRESS: 0%" and the unit carried on)
-              debugf("[OTA] SD update could not start (%u bytes): %s\n", (unsigned)firmware.size(), Update.errorString());
-              sd_fw_lcd_message("SD FW FAILED!   ", "CANNOT START    ");
-              delay(3000);
-            }
-            sd_ota_lcd_active = false;
-            if (firmware) firmware.close();
-          }
-        }
-      }
 
   last_activity_time = millis(); // v5.85: Trigger safety heartbeat starting now
   last_key_time = millis(); // v5.79: Prevent UI ghosting on first session
@@ -2375,7 +2044,7 @@ void loop() {
                !wifi_active && lcdkeypad_start == 0) {
       debugf("[PWR] LOCKUP RECOVERY: %s mutex held for over %lu min. Forcing Reboot...\n",
              modemIsBusy ? "modem" : "fs", (unsigned long)(LOCKUP_REBOOT_MS / 60000));
-      healer_reboot_in_progress = true; // Keep the counters across the restart
+      set_healer_reboot(true); // Keep the counters across the restart
       vTaskDelay(500 / portTICK_PERIOD_MS);
       ESP.restart();
     }
@@ -2415,7 +2084,7 @@ void loop() {
        debugln("[HEAL] CRITICAL: 96 slots in a row with nothing delivered (24h). Forcing System Recovery Reboot...");
        heal_undelivered_slots = 0; // Once per 24 h at most during a real outage
        diag_consecutive_http_fails = 0;
-       healer_reboot_in_progress = true; // v5.55: Protect counters
+       set_healer_reboot(true); // v5.55: Protect counters
        vTaskDelay(2000 / portTICK_PERIOD_MS);
        ESP.restart();
     }
@@ -2538,6 +2207,80 @@ void print_reset_reason(RESET_REASON reason) {
 }
 
 // ------------------------------------------------------------------------
+// v7.02 restart-safe state (globals.h U_KEEP_*). Called once in setup, right after the reset reason
+// is known and before anything reads these words. Returns true when the kept words are valid.
+static void seed_th_by_hour() {
+  // v5.60: time-of-day anchors for the temperature/humidity rescue until the sensor gives a reading
+  int boot_hr = 10; // Default to mid-morning if RTC fails
+  if (diag_rtc_battery_ok) {
+    DateTime now = rtc.now();
+    boot_hr = now.hour();
+  }
+  if (boot_hr >= 0 && boot_hr < 6) { // Night
+    last_valid_temp = 18.0; last_valid_hum = 90.0;
+  } else if (boot_hr >= 6 && boot_hr < 12) { // Morning
+    last_valid_temp = 21.0; last_valid_hum = 78.0;
+  } else if (boot_hr >= 12 && boot_hr < 18) { // Afternoon
+    last_valid_temp = 24.5; last_valid_hum = 69.0;
+  } else { // Evening
+    last_valid_temp = 20.0; last_valid_hum = 86.0;
+  }
+}
+
+// v7.02: the kept day total also goes to NVS (when it changes), for when the words are lost (power cut,
+// install of a new image). Only ever used as a floor for the same MET day, never added.
+static float dc_saved_v = -1.0f;
+static uint32_t dc_saved_k = 0xFFFFFFFFu;
+void day_cum_nvs_save() {
+  const float v = rtc_daily_cum_rf;
+  const uint32_t k = rtc_daily_cum_day;
+  if (v == dc_saved_v && k == dc_saved_k) return;
+  Preferences p;
+  if (p.begin("daycum", false)) {
+    p.putFloat("v", v);
+    p.putUInt("k", k);
+    p.end();
+    dc_saved_v = v;
+    dc_saved_k = k;
+  }
+}
+void day_cum_wipe() {
+  day_cum_clear();
+  day_cum_nvs_save();
+}
+
+bool keep_state_init(int reset_reason) {
+  const bool ok = keep_words_valid(reset_reason == POWERON_RESET);
+  if (!ok) {
+    keep_words_reset();   // anchors: set in setup() after the ULP program is loaded
+    Preferences p;        // the day total from NVS (power cut, new image)
+    if (p.begin("daycum", true)) {
+      const uint32_t k = p.getUInt("k", 0);
+      const float v = p.getFloat("v", 0.0f);
+      p.end();
+      if (k != 0 && v >= 0.0f && v <= RF_DAY_MAX) {
+        day_cum_store(k, v);
+        dc_saved_v = v;
+        dc_saved_k = k;
+      }
+    }
+  }
+  // Seed when not valid (power-on, first start, garbage): what the TWS rescue uses until the sensor reads
+  if (!keep_th_valid()) seed_th_by_hour();
+  if (last_valid_wd < 0 || last_valid_wd >= 360) last_valid_wd = 0;
+  if (diag_crash_count < 0 || diag_crash_count > 100) diag_crash_count = 0;
+  diag_crash_task_rtc[15] = '\0';
+  if ((RTC_SLOW_MEM[U_RF_HOLDOFF] & 0xFFFF) > RF_HOLDOFF_TICKS) RTC_SLOW_MEM[U_RF_HOLDOFF] = 0;   // rain hold-off
+  return ok;
+}
+
+// Before restarting into another firmware image (OTA install or go-back, SD install): that image may
+// not keep these words up to date, so this image must not trust them if it is started again later.
+void keep_state_invalidate() {
+  RTC_SLOW_MEM[U_KEEP_MAGIC] = 0;
+}
+
+// ------------------------------------------------------------------------
 void ULP_COUNTING(uint32_t us) {
   // Clear ULP variables on Power-On reset only (Reason 1 or 14)
   // This prevents using garbage values from uninitialized RTC RAM.
@@ -2548,17 +2291,11 @@ void ULP_COUNTING(uint32_t us) {
   // v7.93: Only wipe on HARD Power-On (1). 
   if (reason == 1) {
     debugln("[ULP] Hard Power-On. Wiping ULP counters.");
-    rf_count.val = 0;
-    cur_state.val = 1;       // Pin 34 is pulled HIGH by external resistor
-    prev_state.val = 1;
-    debounced_state.val = 1;
-    debounce_cnt.val = 0;
-    wind_count.val = 0;
-    wind_prev_state.val = 0;
-    wind_debounced_state.val = 0;
-    wind_debounce_cnt.val = 0;
-    calib_count.val = 0;
-    calib_mode_flag.val = 0;
+    // v7.02: the debounce starts from the pins' real levels (keep_state.h ulp_rain_state_poweron):
+    // assuming "high" counted a phantom tip when the bucket rested with its magnet on the reed.
+    pinMode(34, INPUT);
+    pinMode(35, INPUT);
+    ulp_rain_state_poweron(digitalRead(34), digitalRead(35));
   } else {
     debug("[ULP] Warm Boot. Preserving Counters. RF=");
     debugln(rf_count.val);
@@ -2573,103 +2310,11 @@ void ULP_COUNTING(uint32_t us) {
 
   // RTC_SLOW_MEM[13] = 0; // REMOVED: Potential memory corruption source
   ulp_set_wakeup_period(0, us);
+  // v7.02: the program is in ulp_rain_program.h (also run by bench/tests/test_ulp_rain.c)
   const ulp_insn_t ulp_rf[] = {
-
-      // rf_count, cur_state, prev_state, debounced_state,  debounce_cnt;
-      // read the rf pin into cur_state;
-      // check if this cur_state is different from the previous state
-      // (prev_state)
-      // if different, store this cur_state as the prev_state for next time
-      // processing
-      // and also start a debouncing algo. init decbounce_cnt
-      // --- RAINFALL SECTION (Falling Edge 1 -> 0) ---
-      I_GPIO_READ(GPIO_NUM_34), // R0 = current state of GPIO 34 (RTC_IO 4)
-
-      I_MOVI(R3, 0), I_LD(R1, R3, U_PREV_STATE), // R1 = prev_state
-
-      I_MOVR(R2, R0),     // R2 = current state
-      I_ADDR(R0, R1, R2), // R0 = R1 + R2
-      M_BGE(1, 2),        // If both are 1 (2), states haven't changed -> Jump 1
-      M_BL(1, 1),         // If both are 0 (0), states haven't changed -> Jump 1
-
-      // States are different, start debouncing
-      I_MOVI(R3, 0), I_ST(R2, R3, U_PREV_STATE), // prev_state = current
-      I_MOVI(R0, (10000 / WIND_SAMPLING_US)),     // Scaled to maintain 10ms total rain debounce
-      I_ST(R0, R3, U_DEBOUNCE_CNT),
-      M_BX(4), // Skip to next sensor while debouncing
-
-      M_LABEL(1), I_MOVI(R3, 0), I_LD(R0, R3, U_DEBOUNCE_CNT),
-      M_BGE(2, 1), // If count > 0, go to decrement
-      M_BX(4),     // If 0, no change, skip to next sensor
-
-      M_LABEL(2), I_SUBI(R0, R0, 1), I_MOVI(R3, 0),
-      I_ST(R0, R3, U_DEBOUNCE_CNT), M_BGE(4, 1), // If still > 0, exit
-
-      // Debounce finished! Validate state change
-      I_MOVI(R3, 0), I_LD(R1, R3, U_PREV_STATE), // R1 = new stable state
-      I_LD(R2, R3, U_DEBOUNCED_STATE),           // R2 = old stable state
-      I_ADDR(R0, R1, R2), M_BGE(4, 2),           // Steady High (1+1=2) -> Skip
-      M_BL(4, 1),                                // Steady Low (0+0=0) -> Skip
-
-      I_ST(R1, R3, U_DEBOUNCED_STATE), // Update stable state
-
-      // Transition detected! Is it Falling Edge (1 -> 0)?
-      I_ADDI(R0, R1, 0),
-      M_BGE(4,
-            1), // If new state is High (1), it's a 0->1 transition, skip count
-
-      // If we are here, it's a 1 -> 0 transition (TIP)
-      // Check Calibration Mode
-      I_LD(R0, R3, U_CALIB_MODE), M_BGE(10, 1),
-
-      // Normal Count
-      I_LD(R0, R3, U_RF_COUNT), I_ADDI(R0, R0, 1), I_ST(R0, R3, U_RF_COUNT),
-      M_BX(4),
-
-      M_LABEL(10), // Calibration Count
-      I_LD(R0, R3, U_CALIB_COUNT), I_ADDI(R0, R0, 1),
-      I_ST(R0, R3, U_CALIB_COUNT),
-
-      // --- WIND SECTION (Rising Edge 0 -> 1) ---
-      M_LABEL(4),
-      I_GPIO_READ(GPIO_NUM_35), // R0 = current state of GPIO 35 (RTC_IO 5)
-      I_MOVI(R3, 0), I_LD(R1, R3, U_WIND_PREV_STATE), // R1 = prev_state
-
-      I_MOVR(R2, R0),     // R2 = current state
-      I_ADDR(R0, R1, R2), // R0 = R1 + R2
-      M_BGE(11, 2),        // If both are 1 (2), states haven't changed -> Jump 11
-      M_BL(11, 1),         // If both are 0 (0), states haven't changed -> Jump 11
-
-      // States are different, start debouncing
-      I_MOVI(R3, 0), I_ST(R2, R3, U_WIND_PREV_STATE), // prev_state = current
-      I_MOVI(R0, WIND_DEBOUNCE_CYCLES),               // Parameterized wind debounce loop count
-      I_ST(R0, R3, U_WIND_DEBOUNCE_CNT),
-      M_BX(5), // Skip to exit while debouncing
-
-      M_LABEL(11), I_MOVI(R3, 0), I_LD(R0, R3, U_WIND_DEBOUNCE_CNT),
-      M_BGE(12, 1), // If count > 0, go to decrement
-      M_BX(5),      // If 0, no change, skip to exit
-
-      M_LABEL(12), I_SUBI(R0, R0, 1), I_MOVI(R3, 0),
-      I_ST(R0, R3, U_WIND_DEBOUNCE_CNT), M_BGE(5, 1), // If still > 0, exit
-
-      // Debounce finished! Validate state change
-      I_MOVI(R3, 0), I_LD(R1, R3, U_WIND_PREV_STATE), // R1 = new stable state
-      I_LD(R2, R3, U_WIND_DEBOUNCED_STATE),           // R2 = old stable state
-      I_ADDR(R0, R1, R2), M_BGE(5, 2),           // Steady High (1+1=2) -> Skip
-      M_BL(5, 1),                                // Steady Low (0+0=0) -> Skip
-
-      I_ST(R1, R3, U_WIND_DEBOUNCED_STATE), // Update stable state
-
-      // Transition detected! Is it Rising Edge (0 -> 1)?
-      I_ADDI(R0, R1, 0),
-      M_BL(5, 1), // If new state is Low (0), it's a 1->0 transition, skip (Wind is Rising Edge only)
-
-      // Rising Edge!
-      // v5.68 FIX: ULP Anemometer Debounce added successfully
-      I_LD(R0, R3, U_WIND_COUNT), I_ADDI(R0, R0, 1), I_ST(R0, R3, U_WIND_COUNT),
-
-      M_LABEL(5), I_HALT()};
+#include "ulp_rain_program.h"
+  };
+  static_assert(sizeof(ulp_rf) <= 512, "ULP program over the 512-byte ULP reserve");
 
   rtc_gpio_init(GPIO_NUM_2);
   rtc_gpio_set_direction(GPIO_NUM_2, RTC_GPIO_MODE_OUTPUT_ONLY);

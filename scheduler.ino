@@ -110,6 +110,8 @@ void scheduler(void *pvParameters) {
     int wait_gprs_timeout = 0, mins_into = 0;
     int last_sampleNo = 0;
     uint32_t captured_rf = 0, captured_wind = 0;
+    uint32_t cap_slot_unix = 0; // v7.02: this slot's time, for slots_since_capture
+    int cap_slots = 1;
     uint16_t curr_rf_raw = 0, rf_raw_delta = 0;
     char content_buf[256] = "";
     char tmp_parse[32] = "";
@@ -315,45 +317,29 @@ void scheduler(void *pvParameters) {
       }
 #endif
 
+      // v7.02: slots since the rain/wind was last read (keep_state.h slots_since_capture)
+      cap_slot_unix =
+          DateTime(cur_year, cur_month, cur_day, cur_hr, (cur_min / 15) * 15, 0).unixtime();
+      cap_slots = slots_since_capture(cap_slot_unix);
+      if (cap_slots > 1) debugf("[SCHED] %d slots since the last reading (missed slots).\n", cap_slots);
+
 #if (SYSTEM == 0) || (SYSTEM == 2) || (SYSTEM == 3)
-      // 32-bit RF Accumulation (Handles 16-bit ULP wrap without reset)
-      curr_rf_raw = rf_count.val;
-      rf_raw_delta = (curr_rf_raw >= last_raw_rf_count)
-                         ? (curr_rf_raw - last_raw_rf_count)
-                         : (65536 + curr_rf_raw - last_raw_rf_count);
-
-      // v5.52 refinement: If delta is huge (>= 65000), it means the ULP
-      // counter is now LOWER than before. This is usually a hardware
-      // reset/fiddle, not a rollover. Instead of discarding the tips,
-      // we assume it reset to 0, so the 'delta' is simply the new count.
-      // v5.65 fix: Threshold raised 65000[INFO]65535. 65535 is the only delta
-      // value that is mathematically unreachable via normal 16-bit rollover
-      // (max legitimate rollover = 65535[INFO]0 = delta 1). The range 65000..65534
-      // is also impossible for rain but is safely caught by the noise-surge
-      // cap (> 5000) immediately below, making 65000 here redundant.
-      if (rf_raw_delta >= 65535) {
-        debugln("[Rain] ULP Hardware Reset detected. Resyncing count.");
-        rf_raw_delta = curr_rf_raw;
+      // 32-bit RF Accumulation (Handles 16-bit ULP wrap without reset): keep_state.h rf_capture_slot
+      {
+        int rf_evt;
+        curr_rf_raw = rf_count.val;
+        captured_rf = rf_capture_slot(curr_rf_raw, &rf_raw_delta, &rf_evt);
+        if (rf_evt == RF_EVT_RESET) debugln("[Rain] ULP Hardware Reset detected. Resyncing count.");
+        if (rf_evt == RF_EVT_SURGE) debugf1("[Rain] Ignoring Delta Surge: %d (Noise)\n", rf_raw_delta);
       }
-
-      // v7.79 delta-cap: Ignore massive surges (electrical noise)
-      if (rf_raw_delta > 5000) {
-        debugf1("[Rain] 🛡️ Ignoring Delta Surge: %d (Noise)\n",
-                rf_raw_delta);
-        rf_raw_delta = 0;
-      }
-      total_rf_pulses_32 += rf_raw_delta;
-      last_raw_rf_count = curr_rf_raw;
-
-      captured_rf = total_rf_pulses_32 - last_sched_rf_pulses_32;
-      last_sched_rf_pulses_32 = total_rf_pulses_32;
 
       rf_value = (float)captured_rf * RF_RESOLUTION;
 
       // v5.52 Sanity Cap: If rf_value exceeds 50mm in 15 minutes
       // (= 200mm/hr, beyond any recorded Indian rainfall event), the pin
       // is floating and ULP counted electrical noise. Discard as noise.
-      if (rf_value > 50.0) {
+      // v7.02: 50 mm per slot since the last reading (missed slots)
+      if (rf_value > 50.0f * cap_slots) {
         debugf1("[Rain] [WARN] Noise Storm: rf_count produced %.1fmm. "
                 "Discarding (pin floating).\n",
                 rf_value);
@@ -417,8 +403,9 @@ void scheduler(void *pvParameters) {
       //                            // Find current avg wind speed as there are
       //                            4 teeths and 15*60 secs in 15mins time
       //                            interval
+      // v7.02: over the time since the last reading (was always 900 s: 2x after one missed slot)
       avgPulsesPerSecond =
-          totalWindPulses / AVG_WS_DURATION_SECONDS; // 15 mins = 900s
+          totalWindPulses / ((float)AVG_WS_DURATION_SECONDS * cap_slots);
       cur_avg_wind_speed =
           WS_CALIBRATION_FACTOR *
           (avgPulsesPerSecond / WIND_TEETH_COUNT); // v5.97: Universal Divisor
@@ -433,6 +420,8 @@ void scheduler(void *pvParameters) {
         cur_avg_wind_speed = 0;
       }
 #endif
+
+      note_capture(cap_slot_unix); // v7.02
 
       {
         // v5.55: Added 30s safety timeout to prevent indefinite hang on first
@@ -997,7 +986,8 @@ void scheduler(void *pvParameters) {
           if (file1) {
             s = file1.size();
             // v5.85: Read 2x record length to guarantee a full last line is captured
-            int read_amount = 2 * (int)record_length;
+            // v7.02: 3 records, so the one before a cut record is in the buffer too
+            int read_amount = 3 * (int)record_length;
             if (s > read_amount) {
               file1.seek(s - read_amount);
             } else {
@@ -1008,23 +998,9 @@ void scheduler(void *pvParameters) {
             content_buf[bytes_read] = '\0'; // Null terminate
             file1.close();
             
-            // v5.85 P11: Robust parsing to find actual last record start.
-            // Addresses issue where seeking record_length lands on the last 
-            // digit of the previous record (e.g. "7\n58,2026...")
-            char *last_nl = strrchr(content_buf, '\n');
-            if (last_nl) {
-                // If the very last char was \n, remove it and look for the one before it
-                if (last_nl[1] == '\0') {
-                    *last_nl = '\0';
-                    char *pen_nl = strrchr(content_buf, '\n');
-                    if (pen_nl) {
-                        memmove(content_buf, pen_nl + 1, strlen(pen_nl + 1) + 1);
-                    }
-                } else {
-                    // There's text AFTER the last \n (partial line?) 
-                    // No, usually our lines end with \n. But let's be safe.
-                    memmove(content_buf, last_nl + 1, strlen(last_nl + 1) + 1);
-                }
+            // v5.85 P11 / v7.02: the last WHOLE record (a record cut by a power loss is skipped)
+            if (!pick_last_record(content_buf, s <= read_amount, RECORD_COMMAS)) {
+              debugln("[SCHED] [WARN] No whole record in the day file's tail: using its last text.");
             }
             file_read_ok = true;
           } else {
@@ -1089,6 +1065,9 @@ void scheduler(void *pvParameters) {
 
         if (last_sampleNo == sampleNo) {
           debugln("Duplicate sample detected (RF). Data already logged.");
+          // v7.02: this slot is already in the file (a restart inside the slot): the tips just
+          // taken were not recorded, so they go back to the next slot (not lost, not counted twice)
+          last_sched_rf_pulses_32 -= captured_rf;
           data_writing_initiated = 0;
           skip_primary_http = true; // No need to hit server with a duplicate
           __atomic_store_n(&httpInitiated, true,
@@ -1107,18 +1086,22 @@ void scheduler(void *pvParameters) {
             last_cumRF = atof(p + 1);
         }
 
-        // v5.59: RF Rescue Protocol
-        // Trust RTC RAM daily total if SPIFFS parsed total is zero mid-day.
-        if (last_cumRF < 0.001 && rtc_daily_cum_rf > 0.001 &&
-            last_sampleNo > 0) {
-          debugln("[RESCUE] RF Cumulative restored from RTC RAM anchor.");
-          last_cumRF = rtc_daily_cum_rf;
-        }
-
         if (last_instRF < 0)
           last_instRF = 0;
         if (last_cumRF < 0)
           last_cumRF = 0;
+
+        // v5.59 RF Rescue / v7.02: the day's total never goes down. Start from the larger of the file's
+        // last total and the kept total of this MET day (keep_state.h day_cum_floor).
+        {
+          const float file_cum = last_cumRF;
+          last_cumRF = day_cum_floor(met_day_key(rf_cls_yy, rf_cls_mm, rf_cls_dd), file_cum);
+          if (last_cumRF != file_cum) {
+            debugf("[RESCUE] Day file gave %.2f mm, kept day total %.2f mm: using the kept total.\n",
+                   file_cum, last_cumRF);
+            diag_rain_reset = true;
+          }
+        }
         debug("Last recorded instRF: ");
         debugln(last_instRF);
         debug("Last recorded cumRF: ");
@@ -1144,7 +1127,8 @@ void scheduler(void *pvParameters) {
         snprintf(cum_rf, sizeof(cum_rf), "%06.2f", float(new_current_cumRF));
         snprintf(ftpcum_rf, sizeof(ftpcum_rf), "%05.2f",
                  float(new_current_cumRF));
-        rtc_daily_cum_rf = new_current_cumRF; // Update persistent anchor
+        day_cum_store(met_day_key(rf_cls_yy, rf_cls_mm, rf_cls_dd), new_current_cumRF); // v7.02
+        day_cum_nvs_save();
         debug("Current calculated cumRF: ");
         debugln(new_current_cumRF);
 #endif
@@ -1217,6 +1201,7 @@ void scheduler(void *pvParameters) {
         last_sampleNo = atoi(content_buf);
         if (last_sampleNo == sampleNo) {
           debugln("Duplicate sample detected (TWSRP).");
+          last_sched_rf_pulses_32 -= captured_rf; // v7.02: tips back to the next slot (see TRG)
           data_writing_initiated = 0;
           skip_primary_http = true;
           __atomic_store_n(&httpInitiated, true,
@@ -1233,22 +1218,28 @@ void scheduler(void *pvParameters) {
         if (p) {
           last_cumRF = atof(p + 1);
 
-          // v5.59: RF Rescue Protocol (TWS-RF)
-          if (last_cumRF < 0.001 && rtc_daily_cum_rf > 0.001 &&
-              last_sampleNo > 0) {
-            debugln("[RESCUE] RF-TWS Cumulative restored from RTC RAM anchor.");
-            last_cumRF = rtc_daily_cum_rf;
-          }
           // v5.52 Sanity Cap: A corrupt record (e.g. from a floating pin
           // noise storm) can store values like 4555.5mm in SPIFFS. If we
           // load that as last_cumRF, ALL subsequent cumulations are wrong.
-          // Cap at 300mm (a full extreme-monsoon day is ~200mm max).
-          if (last_cumRF > 300.0) {
+          // v7.02: the cap is the record field's limit (999.99 mm; was 300 mm,
+          // which a real Western Ghats day can pass), and a corrupt total
+          // falls back to the kept day total below, not to 0.
+          if (!(last_cumRF >= 0.0f && last_cumRF <= RF_DAY_MAX)) {
             debugf1("[Rain] [WARN] Corrupt last_cumRF=%.1f in SPIFFS. "
-                    "Resetting to 0.\n",
+                    "Using the kept day total.\n",
                     last_cumRF);
             last_cumRF = 0.0;
             diag_rain_reset = true;
+          }
+          // v5.59 RF Rescue / v7.02: the day's total never goes down (day_cum_floor)
+          {
+            const float file_cum = last_cumRF;
+            last_cumRF = day_cum_floor(met_day_key(rf_cls_yy, rf_cls_mm, rf_cls_dd), file_cum);
+            if (last_cumRF != file_cum) {
+              debugf("[RESCUE] Day file gave %.2f mm, kept day total %.2f mm: using the kept total.\n",
+                     file_cum, last_cumRF);
+              diag_rain_reset = true;
+            }
           }
           p = strchr(p + 1, ',');
           if (p)
@@ -1296,6 +1287,8 @@ void scheduler(void *pvParameters) {
         // (Removed faulty check that forced diag_rain_reset if last_cumRF was
         // legitimately zero)
 
+        // v7.02: also when the record could not be parsed (day_cum_floor is idempotent)
+        last_cumRF = day_cum_floor(met_day_key(rf_cls_yy, rf_cls_mm, rf_cls_dd), last_cumRF);
         new_current_cumRF = last_cumRF + rf_value;
 
         // Self-Healing Alignment: Cumulative should NEVER decrease within a
@@ -1313,7 +1306,8 @@ void scheduler(void *pvParameters) {
         snprintf(cum_rf, sizeof(cum_rf), "%06.2f", float(new_current_cumRF));
         snprintf(ftpcum_rf, sizeof(ftpcum_rf), "%05.2f",
                  float(new_current_cumRF));
-        rtc_daily_cum_rf = new_current_cumRF; // Update persistent anchor
+        day_cum_store(met_day_key(rf_cls_yy, rf_cls_mm, rf_cls_dd), new_current_cumRF); // v7.02
+        day_cum_nvs_save();
 #endif
 
         // NOTE: file1 was already closed after readBytes() above.
@@ -1979,6 +1973,7 @@ void scheduler(void *pvParameters) {
           debugln("Outside valid window for new file. Skipping retroactive "
                   "logging.");
           data_writing_initiated = 0;
+          last_sched_rf_pulses_32 -= captured_rf; // v7.02: not recorded: the tips go to the next slot
 
           // Phase 13 Fix: Cannot goto and bypass the holistic xSemaphoreGive at
           // the bottom! Must cleanly decouple the SPIFFS handle before jumping
@@ -2019,12 +2014,25 @@ void scheduler(void *pvParameters) {
           debugln("Failed to open new SD file");
         } // #TRUEFIX
 
+#if (SYSTEM == 0) || (SYSTEM == 2) || (SYSTEM == 3)
+        // v7.02: no day file. The day's total goes on from the kept total of this MET day (0 on a new
+        // day): a day file lost or deleted mid-day must not restart the day from 0.
+        float nofile_cum;
+        nofile_cum = day_cum_floor(met_day_key(rf_cls_yy, rf_cls_mm, rf_cls_dd), 0.0f) + rf_value;
+        if (nofile_cum > rf_value) {
+          debugf("[RESCUE] No day file: the day's total goes on from the kept %.2f mm.\n",
+                 nofile_cum - rf_value);
+          diag_rain_reset = true;
+        }
+        day_cum_store(met_day_key(rf_cls_yy, rf_cls_mm, rf_cls_dd), nofile_cum);
+        day_cum_nvs_save();
+#endif
         if (sampleNo == 0) { // First Sample . New file
           debugln("**It is the VERY FIRST DATA . Creating a new file ...");
 // RF
 #if SYSTEM == 0
           // For sample 0, inst and cum are identical (start of day)
-          snprintf(cum_rf, sizeof(cum_rf), "%s", inst_rf);
+          snprintf(cum_rf, sizeof(cum_rf), "%06.2f", nofile_cum); // v7.02 (= inst on a new day)
           snprintf(append_text, sizeof(append_text),
                    "%02d,%04d-%02d-%02d,%02d:%02d,%s,%s,%04d,%05.2f\r\n",
                    sampleNo, temp_year, temp_month, temp_day, record_hr,
@@ -2048,9 +2056,9 @@ void scheduler(void *pvParameters) {
 
 // TWS-RF
 #if SYSTEM == 2
-          snprintf(cum_rf, sizeof(cum_rf), "%06.2f", float(rf_value)); // v6.09: Corrected precision to 2 decimals
+          snprintf(cum_rf, sizeof(cum_rf), "%06.2f", nofile_cum); // v6.09: Corrected precision to 2 decimals
           cum_rf[6] = 0;
-          snprintf(ftpcum_rf, sizeof(ftpcum_rf), "%05.2f", float(rf_value));
+          snprintf(ftpcum_rf, sizeof(ftpcum_rf), "%05.2f", nofile_cum);
           ftpcum_rf[5] = 0;
           snprintf(
               append_text, sizeof(append_text),
@@ -2066,9 +2074,9 @@ void scheduler(void *pvParameters) {
 #endif
 #if SYSTEM == 3
           float log_press = (pressure >= 700.0f && pressure <= 1150.0f) ? pressure : 911.0f;
-          snprintf(cum_rf, sizeof(cum_rf), "%06.2f", float(rf_value));
+          snprintf(cum_rf, sizeof(cum_rf), "%06.2f", nofile_cum);
           cum_rf[6] = 0;
-          snprintf(ftpcum_rf, sizeof(ftpcum_rf), "%05.2f", float(rf_value));
+          snprintf(ftpcum_rf, sizeof(ftpcum_rf), "%05.2f", nofile_cum);
           ftpcum_rf[5] = 0;
           snprintf(
               append_text, sizeof(append_text),
@@ -2267,9 +2275,7 @@ void scheduler(void *pvParameters) {
 #if SYSTEM == 0
             // If no history found, initialize cumulative from current sensor
             // value
-            if (new_current_cumRF == 0 && rf_value > 0) {
-              new_current_cumRF = rf_value;
-            }
+            new_current_cumRF = nofile_cum; // v7.02: kept day total + this slot
             snprintf(cum_rf, sizeof(cum_rf), "%06.2f",
                      float(new_current_cumRF));
             cum_rf[6] = 0;
@@ -2297,9 +2303,9 @@ void scheduler(void *pvParameters) {
 
 // TWS-RF
 #if SYSTEM == 2
-            snprintf(cum_rf, sizeof(cum_rf), "%06.2f", float(rf_value));
+            snprintf(cum_rf, sizeof(cum_rf), "%06.2f", nofile_cum);
             cum_rf[6] = 0;
-            snprintf(ftpcum_rf, sizeof(ftpcum_rf), "%05.2f", float(rf_value));
+            snprintf(ftpcum_rf, sizeof(ftpcum_rf), "%05.2f", nofile_cum);
             ftpcum_rf[5] = 0;
             snprintf(
                 append_text, sizeof(append_text),
@@ -2316,9 +2322,9 @@ void scheduler(void *pvParameters) {
 #endif
 #if SYSTEM == 3
             float log_press = (pressure >= 700.0f && pressure <= 1150.0f) ? pressure : 911.0f;
-            snprintf(cum_rf, sizeof(cum_rf), "%06.2f", float(rf_value));
+            snprintf(cum_rf, sizeof(cum_rf), "%06.2f", nofile_cum);
             cum_rf[6] = 0;
-            snprintf(ftpcum_rf, sizeof(ftpcum_rf), "%05.2f", float(rf_value));
+            snprintf(ftpcum_rf, sizeof(ftpcum_rf), "%05.2f", nofile_cum);
             ftpcum_rf[5] = 0;
             snprintf(
                 append_text, sizeof(append_text),
@@ -2459,8 +2465,8 @@ void scheduler(void *pvParameters) {
               } // #TRUEFIX
               s = file2.size();
               debugln(s);
-              int s_pos = (s > 120) ? s - 120 : 0; // Seek back safely to catch
-                                                   // at least one full newline
+              // v7.02: 3 records back (was 120 bytes), so the one before a cut record is there too
+              int s_pos = (s > 3 * record_length) ? s - 3 * record_length : 0;
               file2.seek(s_pos);
               int len = file2.readBytes(content_buf, sizeof(content_buf) - 1);
               content_buf[len] = 0;
@@ -2468,13 +2474,14 @@ void scheduler(void *pvParameters) {
 
               // Root Cause Fix: Avoid parsing partial floats from previous
               // records
+              // v7.02: the last whole record (pick_last_record, last_record.h)
               char *last_line = content_buf;
-              char *search_ptr = content_buf;
-              while (*search_ptr) {
-                if (*search_ptr == '\n' && *(search_ptr + 1) != '\0') {
-                  last_line = search_ptr + 1; // Move past \n
-                }
-                search_ptr++;
+              if (!pick_last_record(content_buf, s_pos == 0, RECORD_COMMAS)) {
+                // v7.02: empty or no whole record (SPIFFS damage). Parsing it read leftover bytes of
+                // content_buf past the end (strchr(p + 1)) and filled the whole day with a stale total.
+                // Leave that day's file as it is.
+                debugln("[SCHED] [WARN] Previous day file has no whole record: not gap-filled.");
+                continue;
               }
 
               debugln("The last line of the file is (safe extracted): ");
@@ -2759,8 +2766,10 @@ void scheduler(void *pvParameters) {
                 // gaps, the correct behavior is: rain stays flat at start_crf
                 // (no new tips = no new rain). Only add rf_value (sensors
                 // active since this boot) as the delta.
-                float end_crf_backlog =
-                    start_crf + rf_value; // rf_value=0 on POR
+                // v7.02: flat. This slot's tips (rf_value) already go into TODAY's first record;
+                // adding them here as well counted them in both days (whenever 08:30 was missed with
+                // rain pending: long backlog, stuck modem, a restart that keeps its tips).
+                float end_crf_backlog = start_crf;
                 fill_crf = start_crf + ((end_crf_backlog - start_crf) *
                                         gap_idx_roll / total_gaps_roll);
                 if (RF_RESOLUTION > 0) {
@@ -3331,8 +3340,9 @@ void scheduler(void *pvParameters) {
 // v6.56 H-1: Tips counted since the last slot capture (for live LCD/web display).
 // rf_count.val is no longer zeroed each slot, so display the delta from the anchor.
 uint16_t rf_pulses_since_slot() {
-  uint16_t now_raw = rf_count.val;
-  return (uint16_t)(now_raw - last_raw_rf_count);
+  // v7.02: also tips handed back to the next slot (keep_state.h keep_rf_pending)
+  const uint32_t n = keep_rf_pending(rf_count.val);
+  return n > 65535u ? 65535u : (uint16_t)n;
 }
 
 void next_date(int *Nd, int *Nm, int *Ny) {

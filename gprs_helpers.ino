@@ -694,29 +694,33 @@ void sync_rtc_from_server_tm(const char *payload, bool force) {
 
   // Calculate drift in seconds vs current RTC
   // v5.74: Atomic snapshot for multi-field calculation (R-03 fix)
-  int rtc_hour_s, rtc_min_s, rtc_sec_s;
+  int rtc_year_s, rtc_month_s, rtc_day_s, rtc_hour_s, rtc_min_s, rtc_sec_s;
   portENTER_CRITICAL(&rtcTimeMux);
+  rtc_year_s = current_year;
+  rtc_month_s = current_month;
+  rtc_day_s = current_day;
   rtc_hour_s = current_hour;
   rtc_min_s = current_min;
   rtc_sec_s = current_sec;
   portEXIT_CRITICAL(&rtcTimeMux);
 
-  int rtc_total_sec = rtc_hour_s * 3600 + rtc_min_s * 60 + rtc_sec_s;
-  int srv_total_sec = s_hh * 3600 + s_mi * 60 + s_ss;
-  int raw_drift = abs(srv_total_sec - rtc_total_sec);
-  
-  // v5.66: [CRIT] CRITICAL FIX - Handle Midnight Rollover!
-  // If Server=23:59:50 and RTC=00:00:10, drift is technically 20s, not 86380s.
-  int drift = (raw_drift > 43200) ? (86400 - raw_drift) : raw_drift;
+  // v7.02: the drift includes the DATE. It compared the time of day only, so a clock with the right
+  // time but a wrong date (set wrong from the keypad, a bad RTC read) was "within tolerance" and was
+  // never corrected: every record filed under the wrong date. Midnight needs no special case now.
+  const long srv_unix = (long)DateTime(s_yy + 2000, s_mm, s_dd, s_hh, s_mi, s_ss).unixtime();
+  const bool rtc_date_ok = (rtc_year_s >= 2000 && rtc_year_s <= 2099 && rtc_month_s >= 1 &&
+                            rtc_month_s <= 12 && rtc_day_s >= 1 && rtc_day_s <= 31);
+  const long rtc_unix = rtc_date_ok ? (long)DateTime(rtc_year_s, rtc_month_s, rtc_day_s, rtc_hour_s,
+                                                     rtc_min_s, rtc_sec_s).unixtime() : 0;
+  const long drift_l = labs(srv_unix - rtc_unix);
+  const int drift = (drift_l > 100000000L) ? 100000000 : (int)drift_l;
 
   // Threshold: force path=45s, daily path=90s
   int threshold = force ? 45 : 90;
   debugf("[RTC-Sync] Drift = %ds (threshold %ds, force=%d)\n", drift, threshold,
          (int)force);
 
-  if (drift < threshold && raw_drift < 43200) { 
-    // Extra safety: only skip if it's literally just a few seconds off.
-    // If we wrapped days, we probably want to sync anyway just to lock dates.
+  if (drift < threshold) {
     debugln("[RTC-Sync] Drift within tolerance. No correction needed.");
     if (!force) {
       portENTER_CRITICAL(&rtcTimeMux);

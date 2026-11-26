@@ -24,7 +24,7 @@ void windSpeed(void *pvParameters) {
 
   // v5.50 FIX: Do NOT re-anchor last_raw_wind_count here.
   // It is set correctly in setup() to either:
-  //   (a) wind_count.val on fresh boot (prevents spike), or
+  //   (a) wind_count.val when the kept anchors are not valid (v7.02: power-on, new image), or
   //   (b) the saved RTC value on deep sleep wakeup (preserves sleep pulses).
   // Re-anchoring here would erase all ULP pulses counted during deep sleep.
   // Only seed the circular buffer to the current hardware value.

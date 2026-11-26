@@ -130,6 +130,66 @@ static void ota_save() {
   }
 }
 
+// v7.01: the spare app slot has two writers: the office OTA (ota_slot_step, GPRS task) and the keypad SD FW
+// UPDATE (keypad task). Each claims it under spare_mux, so the two never run at the same time: an SD install
+// cannot start while an OTA check, download or install is under way, and no OTA step starts during an SD install.
+static portMUX_TYPE spare_mux = portMUX_INITIALIZER_UNLOCKED;
+static volatile bool ota_step_running = false;
+static bool spare_claim_for_ota() {
+  portENTER_CRITICAL(&spare_mux);
+  const bool ok = !sd_fw_installing;
+  if (ok) ota_step_running = true;
+  portEXIT_CRITICAL(&spare_mux);
+  return ok;
+}
+struct OtaStepRelease {
+  ~OtaStepRelease() { ota_step_running = false; }
+};
+bool spare_claim_for_sd() {
+  portENTER_CRITICAL(&spare_mux);
+  const bool ok = !ota_step_running && !ota_writing_active;
+  if (ok) sd_fw_installing = true;
+  portEXIT_CRITICAL(&spare_mux);
+  return ok;
+}
+
+static void ota_write_state(const OtaState &o) {
+  Preferences p;
+  if (p.begin("espota", false)) {
+    p.putUInt("fcrc", o.file_crc);
+    p.putUInt("icrc", o.image_id);
+    p.putUInt("size", o.size);
+    p.putUInt("have", o.have);
+    p.putUChar("phase", (uint8_t)o.phase);
+    p.putUInt("prev", o.prev);
+    p.putUInt("crashes", o.crashes);
+    p.putUChar("why", (uint8_t)o.why);
+    p.end();
+  }
+}
+
+// v7.01: the keypad SD FW UPDATE has written the spare app slot (called with the slot claimed).
+// installed: the card's image boots next. Any OTA download or trial ends, so the next start is not taken
+// for an OTA image that "did not start"; the office sees the card's image at the next check.
+// Not installed (called before writing starts): the spare slot no longer holds what OTA put there. A
+// download starts again from 0 (resuming would be refused as damaged at the end); an image on trial is
+// kept, as the old firmware it could go back to is gone.
+void ota_sd_wrote_spare(bool installed) {
+  OtaState o;
+  ota_read_state(o);
+  if (installed) {
+    o = {0, 0, 0, 0, '-', 0, 0, 0};
+  } else if (o.phase == 'D') {
+    o.have = 0;
+  } else if (o.phase == 'T' || o.phase == 'I') {
+    o.phase = '-';
+    o.crashes = 0;
+  } else {
+    return;
+  }
+  ota_write_state(o);
+}
+
 // ---------------------------------------------------------------- server address
 // Built in (OTA_SERVER_HOST / OTA_SERVER_TCP_PORT), or set by SMS (VARSHA SET_OTA_SERVER host [port],
 // OFF for the built-in one; v6.57, as the LPC unit's OTASRV.DAT). Kept in NVS "ota-srv".
@@ -328,6 +388,7 @@ static void ota_go_back(const char *why, char code) {
     return;
   }
   debugf("[OTA] New image %s: going back to the old firmware.\n", why);
+  keep_state_invalidate();   // v7.02: the old image may not keep the rain/wind anchors
   delay(300);
   esp_restart();
 }
@@ -376,6 +437,7 @@ void ota_boot_init() {
 
 // Every slot (from the scheduler, never inside a critical section: this reads flash).
 void ota_confirm_step() {
+  if (sd_fw_installing) return;        // v7.01: the slot it would go back to is being written from the SD card
   ota_load();
   if (st.phase != 'T') return;
   if (heal_slot_delivered) {
@@ -501,25 +563,36 @@ static int32_t ota_image_type(const esp_partition_t *part, uint32_t size) {
 // hardware: Nuvoton firmware on a Matrix unit (or the reverse) leaves it with no display or keypad.
 // From the AIOOTA1 block (types 10-27: even Nuvoton, odd Matrix; 28-31 DWLR boards, refused). Firmware
 // without a block, type 0, or a type added later: the "-N"/"-M" ending of fw_version.txt decides.
-int ota_sd_file_ui(File &f, const char *sd_ver) {
+// v7.01: also gives the block's station type and version (type -1, version "" without a block), and reads
+// with its own buffer: it now runs from the keypad, while the GPRS task may be using ota_buf.
+int ota_sd_file_ui(File &f, const char *sd_ver, int32_t *blk_type, char *blk_ver, size_t blk_n) {
   const char *magic = ota_ident_ref->magic;        // no second copy of the marker in this image
   const uint32_t keep = sizeof(OtaIdent) - 1;
   const uint32_t size = f.size();
   int32_t type = -1;
-  for (uint32_t off = 0; off < size && type < 0; off += 2048 - keep) {
-    if (!f.seek(off)) break;
-    const int n = f.read(ota_buf, 2048);
-    if (n <= 0) break;
-    for (int i = 0; i + (int)sizeof(OtaIdent) <= n; i++) {
-      if (memcmp(ota_buf + i, magic, 8) == 0) {
-        memcpy(&type, ota_buf + i + 8, 4);
-        break;
+  if (blk_ver && blk_n) blk_ver[0] = '\0';
+  uint8_t *buf = (uint8_t *)malloc(2048);
+  if (buf) {
+    for (uint32_t off = 0; off < size && type < 0; off += 2048 - keep) {
+      if (!f.seek(off)) break;
+      const int n = f.read(buf, 2048);
+      if (n <= 0) break;
+      for (int i = 0; i + (int)sizeof(OtaIdent) <= n; i++) {
+        if (memcmp(buf + i, magic, 8) == 0) {
+          OtaIdent id;
+          memcpy(&id, buf + i, sizeof(id));
+          type = id.type;
+          if (blk_ver && blk_n) snprintf(blk_ver, blk_n, "%.*s", (int)sizeof(id.version), id.version);
+          break;
+        }
       }
+      if ((off & 0x3FFFF) < 2048) esp_task_wdt_reset();
+      if (n < 2048) break;
     }
-    if ((off & 0x3FFFF) < 2048) esp_task_wdt_reset();
-    if (n < 2048) break;
+    free(buf);
   }
   f.seek(0);
+  if (blk_type) *blk_type = type;
   if (type >= 10 && type <= 27) return (type & 1) ? 0 : 1;
   if (type >= 28 && type <= 31) return -1;          // DWLR board firmware (28 SPATIKA, 30 KSNDMC; 29/31 kept for it)
   // No block, type 0, or an AIO9 type added after this firmware: fw_version.txt decides
@@ -590,6 +663,7 @@ static void ota_install(const esp_partition_t *part) {
   }
   digitalWrite(26, LOW);   // modem off
   vTaskDelay(1500 / portTICK_PERIOD_MS);
+  keep_state_invalidate();   // v7.02: the new image re-anchors (an older one would not keep the words)
   ESP.restart();
 }
 
@@ -635,6 +709,11 @@ void ota_slot_step(int slot) {
   // v6.61: a unit stopped by SMS (VARSHA STOP) still checks in: the office sees it (health "STOPPED")
   // instead of a station gone silent, and can still update it
   if (ota_type() == 0) return;
+  if (!spare_claim_for_ota()) {        // v7.01: the keypad SD FW UPDATE is writing the spare slot
+    debugln("[OTA] SD card firmware update running: OTA step put off.");
+    return;
+  }
+  OtaStepRelease release_on_return;
   // A new image on trial that has just delivered this slot's record is confirmed now, so the check
   // below already reports it kept (otherwise the office showed "On trial" for one more slot).
   // v6.56c: while a new image is on trial the unit checks every slot, and once more in the slot it is

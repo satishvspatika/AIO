@@ -105,6 +105,7 @@ extern volatile bool gprs_active;
 extern volatile bool timeSyncRequired;
 extern volatile bool schedulerBusy;
 extern volatile bool ota_writing_active;
+extern volatile bool sd_fw_installing;   // v7.01: keypad SD FW UPDATE writing the spare app slot
 extern volatile bool sd_ota_lcd_active;
 extern volatile bool initial_boot_complete;
 extern volatile uint32_t last_activity_time; // v5.85: Safety Heartbeat Timer
@@ -489,12 +490,7 @@ extern RTC_DATA_ATTR char diag_crash_task[16]; // v5.59: Survive restart
 
 // Accuracy Counters (v5.49): Use 32-bit accumulators to prevent 16-bit ULP
 // wraps and spikes
-extern RTC_DATA_ATTR uint32_t total_wind_pulses_32;
-extern RTC_DATA_ATTR uint32_t last_sched_wind_pulses_32;
-extern RTC_DATA_ATTR uint16_t last_raw_wind_count; // Raw 16-bit ULP snapshot
-extern RTC_DATA_ATTR uint32_t total_rf_pulses_32;
-extern RTC_DATA_ATTR uint32_t last_sched_rf_pulses_32;
-extern RTC_DATA_ATTR uint16_t last_raw_rf_count; // Raw 16-bit ULP snapshot
+// v7.02: these six live in the ULP word area (U_KEEP_* below), not RTC_DATA_ATTR: see there.
 
 // v5.49 Splitted Diagnostic Trackers for Golden Data Reporting
 extern RTC_DATA_ATTR int diag_ndm_count;
@@ -528,25 +524,21 @@ extern RTC_DATA_ATTR char cached_server_ip[32];
 extern RTC_DATA_ATTR char cached_server_domain[64];
 extern RTC_DATA_ATTR bool dns_fallback_active;
 extern RTC_DATA_ATTR int preferred_ftp_mode;
-extern RTC_DATA_ATTR bool healer_reboot_in_progress;
+// healer_reboot_in_progress: v7.02, in the ULP word area (U_KEEP_HEALER below)
 
 // Health Report Retry Logic (persists across deep sleep)
 extern RTC_DATA_ATTR bool diag_fw_just_updated;
 extern RTC_DATA_ATTR bool rtc_daily_sync_done;
 // v5.85: badReads relocated to main process block
 
-// ULP Memory Map (Manual offsets to ensure hardware reachability)
-#define U_RF_COUNT 512
-#define U_CUR_STATE 513
-#define U_PREV_STATE 514
-#define U_DEBOUNCED_STATE 515
-#define U_DEBOUNCE_CNT 516
-#define U_WIND_COUNT 517
-#define U_WIND_PREV_STATE 518
-#define U_CALIB_COUNT 519
-#define U_CALIB_MODE 520
-#define U_WIND_DEBOUNCED_STATE 521
-#define U_WIND_DEBOUNCE_CNT 522
+// ULP Memory Map (U_RF_COUNT ...): v7.02, in keep_state.h with the restart-safe words after it
+
+#include "keep_state.h" // v7.02: restart-safe state next to the ULP counters
+#include "last_record.h" // v7.02: last whole record of a day file / backlog line
+bool keep_state_init(int reset_reason);  // AIO9_5.0.ino: true = the kept words are valid
+void keep_state_invalidate();            // before a restart into another image
+void day_cum_nvs_save();                 // v7.02: the kept day total to NVS when it changed
+void day_cum_wipe();                     // v7.02: a deliberate wipe of the day's records
 
 extern int ULP_WAKEUP_TC; // ulp runs every 1ms (High Resolution for Wind)
 
@@ -577,10 +569,8 @@ extern RTC_DATA_ATTR int heal_undelivered_slots;   // v6.56 M-1
 extern RTC_DATA_ATTR bool heal_slot_delivered;     // v6.56 M-1
 extern RTC_DATA_ATTR bool fresh_boot_check_done;
 extern RTC_DATA_ATTR bool apn_saved_this_sim;
-extern RTC_DATA_ATTR float last_valid_temp;
-extern RTC_DATA_ATTR float last_valid_hum;
-extern RTC_DATA_ATTR int last_valid_wd;      // v5.59: WD Rescue Anchor
-extern RTC_DATA_ATTR float rtc_daily_cum_rf; // v5.59: RF Golden Anchor
+// last_valid_temp / last_valid_hum / last_valid_wd: v7.02, in the ULP word area (U_KEEP_* below)
+// rtc_daily_cum_rf (v5.59 RF anchor): v7.02, kept with its day in the ULP word area (keep_state.h)
 extern RTC_DATA_ATTR float rtc_prev_wind_speed_avg; // v6.09: Prev Wind Speed Avg cached in RTC memory
 
 // RF
@@ -765,6 +755,7 @@ enum UI_FIELD_ID {
   FLD_RF_RES,
   FLD_DELETE_DATA,
   FLD_SD_COPY,
+  FLD_SD_FW,      // v7.01: SD FW UPDATE (firmware from the SD card, keypad only)
   FLD_BATTERY,
 #if USE_NUVOTON_UI == 1
   FLD_BATTERY_3V3,

@@ -226,6 +226,50 @@ def app_slot_size(csv_path):
             return int(s, 0) * mult
     raise ValueError(f"No app0 partition in {csv_path}")
 
+# v7.02: the firmware keeps its restart-safe state and the ULP counters in RTC slow memory from word 512
+# (globals.h U_RF_COUNT .. U_KEEP_LAST). The linker places RTC_DATA_ATTR / RTC_NOINIT_ATTR / force_slow
+# variables from 0x50000200 upwards and knows nothing about those words, so if they ever grow past
+# 0x50000800 they would overlap the rain counter: random rain after every restart. Checked on every build.
+RTC_KEEP_START = 0x50000000 + 4 * 512
+
+def elf_symbols(elf_path, wanted):
+    """Values of the named symbols in a 32-bit little-endian ELF (no toolchain needed)."""
+    import struct
+    data = Path(elf_path).read_bytes()
+    if data[:4] != b"\x7fELF" or data[4] != 1 or data[5] != 1:
+        raise ValueError("not a 32-bit little-endian ELF")
+    e_shoff, = struct.unpack_from("<I", data, 0x20)
+    e_shentsize, e_shnum = struct.unpack_from("<HH", data, 0x2E)
+    secs = [struct.unpack_from("<IIIIIIIIII", data, e_shoff + i * e_shentsize) for i in range(e_shnum)]
+    found = {}
+    for sh in secs:
+        if sh[1] != 2:            # SHT_SYMTAB
+            continue
+        strtab = secs[sh[6]]      # sh_link
+        str_off = strtab[4]
+        for k in range(sh[5] // 16):
+            st_name, st_value = struct.unpack_from("<II", data, sh[4] + k * 16)
+            end = data.index(b"\0", str_off + st_name)
+            name = data[str_off + st_name:end].decode("ascii", "replace")
+            if name in wanted:
+                found[name] = st_value
+    return found
+
+def check_rtc_layout(elf_path):
+    names = ["_rtc_data_end", "_rtc_bss_end", "_rtc_noinit_end", "_rtc_force_slow_end"]
+    syms = elf_symbols(elf_path, set(names))
+    if not syms:
+        print_error("RTC layout check: no _rtc_*_end symbols in the ELF")
+        return False
+    top = max(v for v in syms.values() if 0x50000000 <= v < 0x50002000)
+    room = RTC_KEEP_START - top
+    if room < 0:
+        print_error(f"RTC layout: RTC variables end at 0x{top:08X}, over the ULP counter words at "
+                    f"0x{RTC_KEEP_START:08X}. Move variables out of RTC memory (see globals.h U_KEEP_*).")
+        return False
+    print_success(f"RTC layout OK: RTC variables end at 0x{top:08X}, {room} bytes below the ULP words")
+    return True
+
 def build_config(system, unit, output_name, flash_size="8mb", flash_fqbn="8M", partition_csv="partitions.csv", use_nuvoton_ui=1):
     """Build a specific configuration for a specific flash hardware and UI variant"""
     # Tagged output name includes UI variant and flash size
@@ -283,6 +327,10 @@ def build_config(system, unit, output_name, flash_size="8mb", flash_fqbn="8M", p
             print_error(f"Build used the wrong partition table (expected {partition_csv}). Not exported.")
             return False
         print_success("Compilation successful")
+        elf = config_build_dir / f"{SKETCH_DIR.name}.ino.elf"
+        if not elf.exists() or not check_rtc_layout(elf):
+            print_error("RTC layout check failed (or no ELF). Not exported.")
+            return False
         print_info(f"Partition table: {partition_csv}, app slot {app_slot:,} bytes")
 
         # Resilient binary locator: search config_build_dir first
@@ -329,31 +377,21 @@ def build_config(system, unit, output_name, flash_size="8mb", flash_fqbn="8M", p
             version_match = re.search(r'#define FIRMWARE_VERSION "([^"]+)"', config_content)
             firmware_version = version_match.group(1) if version_match else "UNKNOWN"
             
-            type_prefix = "TRG9" if system == 0 else ("TWS9" if system == 1 else ("TWSRP9" if system == 3 else "TWSRF9"))
-            
-            # Map specific strings based on logic in AIO9_5.0.ino
-            if unit == "KSNDMC_TRG":
-                full_version = f"TRG9-DMC-{firmware_version}"
-            elif unit == "BIHAR_TRG":
-                full_version = f"TRG9-BIH-{firmware_version}"
-            elif unit == "SPATIKA_GEN" and system == 3:
-                full_version = f"TWSRP9-GEN-{firmware_version}"
-            elif unit == "SPATIKA_GEN" and system == 2:
-                full_version = f"TWSRF9-GEN-{firmware_version}"
-            elif unit == "KSNDMC_TWS":
-                full_version = f"TWS9-DMC-{firmware_version}"
-            elif unit == "KSNDMC_ADDON":
-                full_version = f"TWSRF9-DMC-{firmware_version}"
-            else:
-                client = "UNKNOWN"
-                if unit.startswith("KSNDMC"):
-                    client = "DMC"
-                elif "_" in unit:
-                    client = unit.split("_")[0]
-                else:
-                    client = unit
-                full_version = f"{type_prefix}-{client}-{firmware_version}"
-            
+            # v7.01: the unit name exactly as the firmware makes UNIT_VER (AIO9_5.0.ino, the UNIT_CFG/SYSTEM table):
+            # <product>-<network>-<version>-<N|M>, product ending in E (ESP32) from 7.01 (TRG9 -> TRGE ...)
+            names = {
+                ("KSNDMC_OLD", 0): "TRG8-DMC", ("KSNDMC_TRG", 0): "TRGE-DMC", ("BIHAR_TRG", 0): "TRGE-BIH",
+                ("BIHAR_TEST", 0): "TRGE-BIH", ("KSNDMC_TWS", 1): "TWSE-DMC", ("KSNDMC_TWS-AP", 1): "TWSE-AP-DMC",
+                ("KSNDMC_ADDON", 2): "TWSRFE-DMC", ("SPATIKA_GEN", 0): "TRGE-GEN", ("SPATIKA_TRG", 0): "TRGE-GEN",
+                ("SPATIKA_GEN", 1): "TWSE-GEN", ("SPATIKA_TWS", 1): "TWSE-GEN", ("SPATIKA_GEN", 2): "TWSRFE-GEN",
+                ("SPATIKA_ADDON", 2): "TWSRFE-GEN", ("SPATIKA_GEN", 3): "TWSRPE-GEN", ("SPATIKA_TWSRP", 3): "TWSRPE-GEN",
+            }
+            if (unit, system) not in names:
+                print_error(f"No unit name for UNIT_CFG {unit} with SYSTEM {system}: add it to the table (as in AIO9_5.0.ino)")
+                return False
+            type_prefix = names[(unit, system)].split("-")[0]
+            full_version = f"{names[(unit, system)]}-{firmware_version}"
+
             # Append UI Suffix (-N for Nuvoton, -M for Matrix)
             ui_ver_suffix = "-N" if use_nuvoton_ui == 1 else "-M"
             full_version = f"{full_version}{ui_ver_suffix}"
@@ -400,7 +438,7 @@ def build_config(system, unit, output_name, flash_size="8mb", flash_fqbn="8M", p
 
             # [BUILD-05] POST-COMPILATION IDENTITY CHECK
             # Verify that the generated version prefix matches the intended system type
-            expected_prefix = "TRG9" if system == 0 else ("TWS9" if system == 1 else ("TWSRP9" if system == 3 else "TWSRF9"))
+            expected_prefix = type_prefix
             if not full_version.startswith(expected_prefix):
                 print_error(f"IDENTITY MISMATCH: Config intended for {expected_prefix} but got {full_version}!")
                 print_error("Build Aborted to prevent corrupted release package.")

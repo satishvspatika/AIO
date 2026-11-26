@@ -1424,6 +1424,7 @@ void markFileAsDelivered(const char *fileName, bool alreadyLocked) {
 }
 void reset_all_diagnostics() {
   debugln("[SYS] Resetting all diagnostic counters...");
+  day_cum_wipe(); // v7.02: DELETE DATA / factory reset: the day's total starts at 0
 
   backfill_done = false; // Phase 7 Fix: Prevent permanent backfill amnesia after factory wipe.
   

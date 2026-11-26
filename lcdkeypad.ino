@@ -959,6 +959,7 @@ void lcdkeypad(void *pvParameters) {
 
         switch (i) {
         case 1: // CLEAR
+          if (cur_fld_no == FLD_SD_FW) sd_fw_keypad_reset();   // v7.01
           if (cur_mode == eEditOn) {
             if (cur_fld_no == FLD_RF_RES) {
               rf_res_edit_state = 0;
@@ -992,6 +993,7 @@ void lcdkeypad(void *pvParameters) {
             cur_char_no = (cur_char_no + 1 + len) % len;
             if (cur_pos_no < 16) input_buf[cur_pos_no] = inpCharSet[ui_data[cur_fld_no].fieldType][cur_char_no];
           } else {
+            if (cur_fld_no == FLD_SD_FW) sd_fw_keypad_reset();   // v7.01: leaving it installs nothing
             int start_fld = cur_fld_no;
             do {
               cur_fld_no = (cur_fld_no + 1) % FLD_COUNT;
@@ -1198,6 +1200,7 @@ void lcdkeypad(void *pvParameters) {
                  // v5.70: Protect factory wipe with fsMutex
                  if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(10000)) == pdTRUE) {
                     debugln("[LCD] Resolution changed. Factory wiping SPIFFS...");
+                    day_cum_wipe(); // v7.02: the day's records are wiped on purpose: its total starts at 0
                     SPIFFS.remove("/unsent.txt"); SPIFFS.remove("/ftpunsent.txt");
                     File root = SPIFFS.open("/"); 
                     File file = root.openNextFile();
@@ -1259,6 +1262,7 @@ void lcdkeypad(void *pvParameters) {
                        debugln("[LCD] SPIFFS REPAIR COMPLETE. System reboot required.");
                     } else {
                        // Standard File Wipe
+                       day_cum_wipe(); // v7.02: DELETE DATA: the day's total starts at 0
                        SPIFFS.remove("/unsent.txt"); SPIFFS.remove("/ftpunsent.txt");
                        File root = SPIFFS.open("/"); 
                        File file = root.openNextFile();
@@ -1288,6 +1292,12 @@ void lcdkeypad(void *pvParameters) {
                  strcpy(ui_data[FLD_DELETE_DATA].bottomRow, "MUTEX TIMEOUT");
               }
             }
+          } else if (cur_fld_no == FLD_SD_FW) {
+            // v7.01: firmware from the SD card, only from here (sd_fw_update.ino). 1st SET reads the card,
+            // 2nd SET installs what it showed.
+            sd_fw_keypad_set();
+            present_topRow[0] = 0; present_bottomRow[0] = 0;
+            show_now = 1;
           } else if (cur_fld_no == FLD_SD_COPY) {
             if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(2000)) == pdTRUE) {
               lcd.clear(); lcd.print("COPYING TO SD...");
@@ -1472,6 +1482,7 @@ void lcdkeypad(void *pvParameters) {
                         // Surgical Wipe & New ID persistence: Block the scheduler once
                         // v5.70 pattern: Protect with fsMutex
                         if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(10000)) == pdTRUE) {
+                            day_cum_wipe(); // v7.02: records wiped with the ID change: the day's total starts at 0
                             SPIFFS.remove("/unsent.txt"); 
                             SPIFFS.remove("/ftpunsent.txt");
                             SPIFFS.remove("/unsent_pointer.txt");
@@ -1568,6 +1579,7 @@ void lcdkeypad(void *pvParameters) {
             cur_char_no = (cur_char_no - 1 + len) % len;
             if (cur_pos_no < 16) input_buf[cur_pos_no] = inpCharSet[ui_data[cur_fld_no].fieldType][cur_char_no];
           } else {
+            if (cur_fld_no == FLD_SD_FW) sd_fw_keypad_reset();   // v7.01: leaving it installs nothing
             int start_fld = cur_fld_no;
             do {
               cur_fld_no = (cur_fld_no + FLD_COUNT - 1) % FLD_COUNT;
