@@ -1282,9 +1282,9 @@ void handleData() {
   if (low_bat_mode_active) { if(issues.length()>0) issues += ", "; issues += "LOW BAT MODE"; }
   if (!diag_rtc_battery_ok) { if(issues.length()>0) issues += ", "; issues += "RTC FAULT"; }
 #if USE_NUVOTON_UI == 1
-  if (bat_3v3_val > 0.1 && bat_3v3_val < 3.0) { if(issues.length()>0) issues += ", "; issues += "MCU BATTERY LOW"; }
+  if (bat_3v3_val >= GPRS_BAT_MIN_REAL_V && bat_3v3_val < 3.0) { /* v7.03 */ if(issues.length()>0) issues += ", "; issues += "MCU BATTERY LOW"; }
 #endif
-  if (li_bat_val > 0.1 && li_bat_val < 3.6) { if(issues.length()>0) issues += ", "; issues += "GPRS BATTERY LOW"; }
+  if (gprs_bat_below(3.6f)) { /* v7.03 */ if(issues.length()>0) issues += ", "; issues += "GPRS BATTERY LOW"; }
   
   if (solar_val < 2.0) {
     if(issues.length()>0) issues += ", ";

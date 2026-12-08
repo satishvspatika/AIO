@@ -24,8 +24,8 @@ This file consolidates all structural, security, and hardware stability flaws ac
 
 ---
 
-## 🚨 PHASE 2: SERVER API SECURITY (Python / FastAPI)
-*These vulnerabilities allow remote server wipe-outs and full command injection against the Contabo dashboard.*
+## ✅ PHASE 2: SERVER API SECURITY (Python / FastAPI) — CLOSED (2026-12-08)
+*Items 8, 9, 10, 12 and 14 were for the old Contabo health server (`server/`, 75.119.148.192), which the firmware no longer uses (since v6.57). Closed: not used. Item 11 (firmware keys): moved to `secrets.h`, kept out of git; they are still inside the compiled .bin (the unit must send them), which cannot be avoided.*
 
 8. **CSRF "1-Click" Server Wipe**: `/cmd/{stn_id}/DELETE_DATA` and `/delete/{stn_id}` are unauthenticated `GET` routes. A malicious URL loaded dynamically on any site you visit while authenticated to the dashboard will instantly factory-reset a field node. 
    *(Fix: Convert all destructive endpoints to POST).*

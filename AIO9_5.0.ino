@@ -728,6 +728,7 @@ void setup() {
   }
 
   loadGPS(); // v5.51: Ensure coordinates are available even after POR
+  gprs_bat_load(); // v7.03: has this unit's GPRS battery pin shown real readings? (NVS)
 
   // --- OTA Failure Tracking (Change namespace) ---
   prefs.end(); // Close sys-config
@@ -2048,6 +2049,21 @@ void loop() {
       vTaskDelay(500 / portTICK_PERIOD_MS);
       ESP.restart();
     }
+  }
+
+  // v7.03 (audit H-1): a busy flag stuck without a lock held (httpInitiated, schedulerBusy,
+  // health_in_progress, a manual SMS/GPS request, sync_mode) kept the sleep gate below shut, and
+  // the 24 h restart and the 5-min safety valve both sit inside that gate: the unit stayed awake
+  // until its battery was flat. No real session is this long (OTA ~11 min, backlog ~8 min), and
+  // since 7.02 a restart keeps every reading and the rain. Only a time check while awake: costs
+  // nothing in deep sleep. A held lock is left to the LOCKUP RECOVERY above.
+  if (millis() > AWAKE_MAX_MS && !modemIsBusy && !fsIsBusy && !ota_writing_active &&
+      !sd_fw_installing && !wifi_active && (millis() - last_key_time > AWAKE_KEY_IDLE_MS)) {
+    debugf("[PWR] AWAKE RECOVERY: awake %lu min with nothing running. Restarting...\n",
+           (unsigned long)(millis() / 60000));
+    set_healer_reboot(true); // Keep the counters across the restart
+    vTaskDelay(500 / portTICK_PERIOD_MS);
+    ESP.restart();
   }
 
   // v5.85: Ghost-UI Safety Override

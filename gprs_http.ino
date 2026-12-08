@@ -937,6 +937,7 @@ void prepare_data_and_send() {
 // the old 15-record limit).
 static bool backlog_session_over(int sent_this_slot) {
   if (sent_this_slot >= BACKLOG_MAX_PER_SLOT) return true;
+  // v7.03 (user): kept for all units, divider or not (a slower catch-up loses nothing), as in 7.02
   if (li_bat_val > 0.5f && li_bat_val < BACKLOG_FULL_DRAIN_MIN_V && sent_this_slot >= 15) return true;
   int mi, se;
   portENTER_CRITICAL(&rtcTimeMux);

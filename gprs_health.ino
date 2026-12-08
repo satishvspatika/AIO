@@ -933,9 +933,10 @@ void prepare_and_send_status(char *gsm_no, bool alreadyLocked) {
   snprintf(battery, sizeof(battery), "%04.1f", li_bat_val);
   bat_val = li_bat_val; // bat_val is given for storage in spiffs
 
-  // Brownout Safeguard: If battery is critically low (< 3.35V), block 2A RF transmit surge to prevent brownout reset
-  if (li_bat_val > 0.1f && li_bat_val < 3.35f) {
-    debugf("[SMS] CRITICAL: Battery too low for SMS RF transmit (%.2fV < 3.35V). Blocking transmit to prevent Brownout Reset.\n", li_bat_val);
+  // Brownout Safeguard: a low GPRS battery would collapse under the 2 A transmit burst.
+  // v7.03: 3.4 V like Survival Mode (was 3.35 V), and only a believed reading (gprs_bat_below)
+  if (gprs_bat_low_for_sms()) { // v7.03
+    debugf("[SMS] Battery too low for SMS transmit (%.2fV < 3.4V): not sent.\n", li_bat_val);
     strcpy(ui_data[FLD_SEND_STATUS].bottomRow, "LOW BATT (<3.4V)");
     show_now = 1;
     if (!alreadyLocked) xSemaphoreGive(modemMutex);
@@ -1099,6 +1100,16 @@ void get_lat_long_date_time(char *gsm_no, bool alreadyLocked) {
   char status_response[256];
   char gprs_xmit_buf[300];
   msg_sent = 0;
+
+  // v7.03: the same battery check as the status SMS (there was none here)
+  li_bat_val = get_calibrated_battery_voltage();
+  if (gprs_bat_low_for_sms()) { // v7.03
+    debugf("[GPS] Battery too low for SMS transmit (%.2fV < 3.4V): not sent.\n", li_bat_val);
+    strcpy(ui_data[FLD_SEND_GPS].bottomRow, "LOW BATT (<3.4V)");
+    show_now = 1;
+    if (!alreadyLocked) xSemaphoreGive(modemMutex);
+    return;
+  }
 
   // Ensure modem bearer context (CGACT 1,1) is active before requesting location via CLBS
   verify_bearer_or_recover();

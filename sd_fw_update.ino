@@ -239,7 +239,9 @@ static void sd_fw_install() {
     sd_fw_rows("SLOT DUE SOON", "TRY IN 5 MIN");
     return;
   }
-  if (li_bat_val > 0.5f && li_bat_val < SD_FW_MIN_BATTERY_V) {
+  // v7.03: only on a unit known to have a divider (a missing divider must not block the engineer;
+  // the install does not use the modem and the ESP32 has its own battery)
+  if (gprs_bat_low_known(SD_FW_MIN_BATTERY_V)) {
     sd_fw_rows("SD FW REFUSED:", "BATTERY LOW");
     return;
   }

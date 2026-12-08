@@ -1610,8 +1610,12 @@ void read_and_calibrate_voltages() {
 
   // 2. Read Battery Voltage on GPIO33 (ADC1_CHANNEL_5)
   long bat_sum = 0;
+  int bat_min = 4095, bat_max = 0; // v7.03: spread of the samples (steadiness test, gprs_bat_slot_decide)
   for (int i = 0; i < 10; i++) {
-    bat_sum += adc1_get_raw(ADC1_CHANNEL_5);
+    const int raw = adc1_get_raw(ADC1_CHANNEL_5);
+    bat_sum += raw;
+    if (raw < bat_min) bat_min = raw;
+    if (raw > bat_max) bat_max = raw;
     vTaskDelay(2 / portTICK_PERIOD_MS);
   }
   uint32_t avg_bat_raw = bat_sum / 10;
@@ -1619,6 +1623,9 @@ void read_and_calibrate_voltages() {
   float bat_pin_volt = (float)bat_mv / 1000.0;
   li_bat_val = bat_pin_volt * (840.0 / 620.0) * last_cal_factor;  // Hardware resistor divider: R1=220k, R2=620k (840/620 = 1.3548)
   li_bat = li_bat_val;
+  li_bat_spread = ((float)esp_adc_cal_raw_to_voltage(bat_max, &adc_chars_unit1) -
+                   (float)esp_adc_cal_raw_to_voltage(bat_min, &adc_chars_unit1)) / 1000.0f *
+                  (840.0f / 620.0f) * last_cal_factor;
 
   // 3. Read 3.3V Rail on GPIO36 (ADC1_CHANNEL_0)
   long v33_sum = 0;
@@ -1663,13 +1670,122 @@ float get_calibrated_battery_voltage() {
     esp_adc_cal_characterize(ADC_UNIT_1, ADC_ATTEN_DB_11, ADC_WIDTH_BIT_12, 1100, &adc_chars);
     initialized = true;
   }
-  uint32_t voltage_mv = esp_adc_cal_raw_to_voltage(adc1_get_raw(ADC1_CHANNEL_5), &adc_chars);
+  // v7.03: 10 samples (was 1), as the Nuvoton build, and their spread for the steadiness test
+  long bat_sum = 0;
+  int bat_min = 4095, bat_max = 0;
+  for (int i = 0; i < 10; i++) {
+    const int raw = adc1_get_raw(ADC1_CHANNEL_5);
+    bat_sum += raw;
+    if (raw < bat_min) bat_min = raw;
+    if (raw > bat_max) bat_max = raw;
+    vTaskDelay(2 / portTICK_PERIOD_MS);
+  }
+  uint32_t voltage_mv = esp_adc_cal_raw_to_voltage(bat_sum / 10, &adc_chars);
   li_bat_val = ((float)voltage_mv / 1000.0) * (840.0 / 620.0);  // Hardware resistor divider: R1=220k, R2=620k (840/620 = 1.3548)
   li_bat = li_bat_val;
+  li_bat_spread = ((float)esp_adc_cal_raw_to_voltage(bat_max, &adc_chars) -
+                   (float)esp_adc_cal_raw_to_voltage(bat_min, &adc_chars)) / 1000.0f * (840.0f / 620.0f);
   return li_bat_val;
 #endif
 }
 
+
+// ---------------------------------------------------------------- v7.03: GPRS battery checks
+// See globals.h (GPRS_BAT_*). NVS namespace "gprs-bat": "real" (the unit has shown real readings),
+// "nb_day" (yyyymmdd: a try delivered while the reading said low, so it is not believed that day).
+static volatile bool gb_real_seen = false;
+static volatile int gb_not_believed_day = 0;
+RTC_DATA_ATTR static int gb_real_run = 0;      // slots in a row with a real-looking reading
+RTC_DATA_ATTR static float gb_run_last_v = 0;  // the previous one (steadiness from slot to slot)
+float li_bat_spread = 0;                       // max - min of the last reading's 10 samples (V)
+RTC_DATA_ATTR static int gb_low_slots = 0;     // Survival Mode slots in a row, for the tries
+RTC_DATA_ATTR static bool gb_try_slot = false; // this slot is a try
+RTC_DATA_ATTR static int gb_try_day = 0;        // its day: a 23:45 try is judged at 00:00
+
+static int gb_today() { return current_year * 10000 + current_month * 100 + current_day; }
+
+void gprs_bat_load() {
+  Preferences p;
+  if (p.begin("gprs-bat", true)) {
+    gb_real_seen = p.getBool("real", false);
+    gb_not_believed_day = p.getInt("nb_day", 0);
+    p.end();
+  }
+  debugf("[PWR] GPRS battery reading: %s\n", gb_real_seen ? "real (divider fitted)" : "not yet shown real");
+}
+
+static bool gb_believed(float v) {
+  if (v < GPRS_BAT_MIN_REAL_V || v > GPRS_BAT_MAX_REAL_V) return false;
+  if (gb_not_believed_day != 0 && gb_not_believed_day == gb_today()) return false;
+  return true;
+}
+
+bool gprs_bat_below(float limit) {
+  const float v = li_bat_val;
+  return gb_believed(v) && v < limit;
+}
+
+// Below limit on a unit known to have a divider (SEND STATUS / GPS, SD FW install): a unit that may
+// have none is never refused for a reading that may mean nothing.
+bool gprs_bat_low_known(float limit) {
+  return gb_real_seen && gprs_bat_below(limit);
+}
+
+// SEND STATUS / SEND GPS (keypad or SMS command): refused only on a unit known to have a divider.
+// A unit that has not shown real readings may have none (healthy battery, low reading); if its modem
+// battery really is weak the SMS just fails: the ESP32 has its own battery.
+bool gprs_bat_low_for_sms() {
+  return gprs_bat_low_known(GPRS_BAT_LOW_V);
+}
+
+bool gprs_bat_slot_decide() {
+  const float v = li_bat_val;
+  // Real-looking: in range and its 10 samples agree (a pin with nothing on it jumps about). Slot
+  // to slot it must also move slowly, as a real battery does: a jump starts the run again from here.
+  if (v >= GPRS_BAT_REAL_FROM_V && v <= GPRS_BAT_REAL_TO_V && li_bat_spread <= GPRS_BAT_STEADY_V) {
+    if (gb_real_run > 0 && fabsf(v - gb_run_last_v) > GPRS_BAT_STEP_V) gb_real_run = 0;
+    gb_run_last_v = v;
+    if (gb_real_run < 1000) gb_real_run++;
+    if (gb_real_run >= GPRS_BAT_REAL_RUN && !gb_real_seen) {
+      gb_real_seen = true;
+      Preferences p;
+      if (p.begin("gprs-bat", false)) { p.putBool("real", true); p.end(); }
+      debugln("[PWR] GPRS battery reading is real (divider fitted): kept.");
+    }
+  } else {
+    gb_real_run = 0;
+  }
+
+  gb_try_slot = false;
+  if (!gprs_bat_below(GPRS_BAT_LOW_V)) {
+    gb_low_slots = 0;
+    return false;
+  }
+  if (gb_low_slots < 9999) gb_low_slots++;
+  // The first low slot is a try too: after an install or SD update (a restart) the engineer sees data
+  // in the first slot on a unit without a divider; also the first slot of a new day.
+  if (!gb_real_seen && (gb_low_slots == 1 || gb_low_slots % GPRS_BAT_TRY_EVERY == 0)) {
+    gb_try_slot = true;
+    gb_try_day = gb_today();
+    debugf("[PWR] GPRS battery reads %.2f V but has never shown a real reading: trying this slot.\n", v);
+    return false;
+  }
+  return true;
+}
+
+void gprs_bat_slot_close(bool delivered) {
+  if (!gb_try_slot) return;
+  gb_try_slot = false;
+  if (!delivered) {
+    debugln("[PWR] Battery try delivered nothing: Survival Mode stays.");
+    return;
+  }
+  gb_not_believed_day = gb_try_day;
+  gb_low_slots = 0;
+  Preferences p;
+  if (p.begin("gprs-bat", false)) { p.putInt("nb_day", gb_not_believed_day); p.end(); }
+  debugln("[PWR] Battery try delivered: the GPRS battery reading is not believed for today.");
+}
 
 // v6.56 H-4: one place that writes the backlog pointer. Caller holds fsMutex.
 // Written to a temp file and renamed, so a power cut leaves the old or the new value.

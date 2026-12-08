@@ -114,8 +114,8 @@ void gprs(void *pvParameters) {
           const bool sms_ok = msg_sent;
 
           // v6.64: and the office page (ota_esp.ino), with the modem still held. Not when the SMS was
-          // refused for a low battery (< 3.35 V, brownout risk): its LOW BATT message stays on screen.
-          if (!(li_bat_val > 0.1f && li_bat_val < 3.35f)) {
+          // refused for a low battery (< 3.4 V, brownout risk, v7.03): its LOW BATT message stays on screen.
+          if (!gprs_bat_low_for_sms()) {
             if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
               strcpy(ui_data[target_fld].bottomRow, "OFFICE CHECK... ");
               show_now = 1;
@@ -162,6 +162,8 @@ void gprs(void *pvParameters) {
 
           if (msg_sent) {
             snprintf(ui_data[target_fld].bottomRow, 17, "%0.3f,%0.3f", lati, longi);
+          } else if (gprs_bat_low_for_sms()) {
+            strcpy(ui_data[target_fld].bottomRow, "LOW BATT (<3.4V)"); // v7.03: refused, not failed
           } else {
             strcpy(ui_data[target_fld].bottomRow, "SMS SEND FAILED ");
           }

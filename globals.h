@@ -188,11 +188,36 @@ void health_report_sent();
 // ones are dropped (was 300, about 3 days). At most 2880 x 71 = 205 KB, a small part of
 // even the 4 MB layout's 1.5 MB SPIFFS.
 #define BACKLOG_MAX_RECORDS 2880
-// v6.56 H-6: below this the slot's record is not written to flash (brownout risk).
-// Between this and 3.4 V (Survival Mode) records are stored for the backlog, modem off.
-#define FLASH_WRITE_MIN_V 3.2f
+// v7.03: GPRS battery checks (global_functions.ino, gprs_bat_below). The ESP32 runs on its own
+// 3.2 V LFP battery, so the GPRS battery never stops a reading being saved (FLASH_WRITE_MIN_V gone).
+// Some field units have no divider on the GPRS battery pin: it then reads a meaningless low value.
+// A reading is believed only if a Li-ion can give it: below 2.5 V or above 4.5 V never (no divider /
+// bad reading): blocks nothing.
+// A unit that has shown real readings (GPRS_BAT_REAL_* below, kept in NVS) has a divider: below 3.4 V
+// it stays in Survival Mode. One that has not may have no divider: in Survival Mode it tries a normal
+// slot at once (its
+// first low slot) and then every GPRS_BAT_TRY_EVERY slots; if one delivers, the reading is not believed
+// for the rest of the day.
+#define GPRS_BAT_MIN_REAL_V 2.5f
+#define GPRS_BAT_MAX_REAL_V 4.5f
+#define GPRS_BAT_LOW_V 3.4f            // Survival Mode, status SMS, GPS SMS
+#define GPRS_BAT_REAL_FROM_V 3.4f      // a reading in REAL_FROM..REAL_TO for REAL_RUN slots in a row:
+#define GPRS_BAT_REAL_TO_V 4.3f        //   the unit has a divider (kept in NVS for good)
+#define GPRS_BAT_REAL_RUN 3
+#define GPRS_BAT_STEADY_V 0.15f        //   and steady: the 10 samples of each within this,
+#define GPRS_BAT_STEP_V 0.25f          //   each slot within this of the previous one
+extern float li_bat_spread;
+#define GPRS_BAT_TRY_EVERY 8           // 2 h
+bool gprs_bat_below(float limit);      // the GPRS battery is believed and below limit
+bool gprs_bat_low_for_sms();           // status / GPS SMS: low on a unit known to have a divider
+bool gprs_bat_low_known(float limit);  // below limit on a unit known to have a divider
+void gprs_bat_load();                  // setup(): NVS state
+bool gprs_bat_slot_decide();           // scheduler, once a slot: true = Survival Mode this slot
+void gprs_bat_slot_close(bool delivered); // scheduler, start of the next slot
 // v6.56 M-1: self-healing limits
 #define HEAL_REBOOT_SLOTS 96                  // 24 h with nothing delivered: one restart
+#define AWAKE_MAX_MS (20UL * 60UL * 1000UL)    // v7.03: awake this long since the wake, nothing
+#define AWAKE_KEY_IDLE_MS (10UL * 60UL * 1000UL) //   running, no key for 10 min: restart (loop())
 #define LOCKUP_REBOOT_MS (14UL * 60UL * 1000UL) // a mutex held this long without a break (an OTA
                                                 // download session can hold the modem ~11 min)
 // v6.56: backlog per slot. Sending stops this many seconds before the next slot boundary

@@ -36,7 +36,8 @@
 #define OTA_INSTALL_NEEDS_S 120         // check + restart need this much before the boundary
 #define OTA_CONFIRM_SLOTS 8             // a new image that delivers nothing in 2 h goes back
 #define OTA_MAX_TRIAL_CRASHES 3         // crash restarts (panic, watchdog) of a new image before it goes back
-#define OTA_MIN_BATTERY_V 3.7f          // GPRS battery: no download below this
+// v7.03 (user, 08/12/2026): no GPRS battery check for a download (some units have no divider, so the
+// reading can be meaningless). Survival Mode still keeps the modem off on a really low battery.
 #define OTA_RESP_MAX (OTA_PIECE_MAX + 1024) // headers + "@xxxxxxxx\n" + piece
 
 // ---------------------------------------------------------------- station type (compile time)
@@ -457,8 +458,7 @@ void ota_confirm_step() {
 // for the same decision after an offer, so the page and the unit never disagree.
 static void ota_wait_code(char *out, size_t n) {
   const int q = get_total_backlogs(false);
-  if (li_bat_val > 0.5f && li_bat_val < OTA_MIN_BATTERY_V) snprintf(out, n, "b%.2f", li_bat_val);
-  else if (q > 0) snprintf(out, n, "q%d", q);
+  if (q > 0) snprintf(out, n, "q%d", q);
   else snprintf(out, n, "0");
 }
 

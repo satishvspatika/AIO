@@ -379,8 +379,9 @@ void refresh_sensor_data() {
 
   if (low_bat_mode_active) active_issues[issue_count++] = "LOW BAT MODE";
   if (!diag_rtc_battery_ok) active_issues[issue_count++] = "RTC FAULT";
-  if (bat_3v3_val > 0.1 && bat_3v3_val < 3.0) active_issues[issue_count++] = "MCU BATTERY LOW";
-  if (li_bat_val > 0.1 && li_bat_val < 3.6) active_issues[issue_count++] = "GPRS BATTERY LOW";
+  // v7.03: below 2.5 V no divider on the pin (not a real LFP reading); GPRS: believed readings only
+  if (bat_3v3_val >= GPRS_BAT_MIN_REAL_V && bat_3v3_val < 3.0) active_issues[issue_count++] = "MCU BATTERY LOW";
+  if (gprs_bat_below(3.6f)) active_issues[issue_count++] = "GPRS BATTERY LOW";
   
   if (solar_val < 2.0) {
     active_issues[issue_count++] = "SOL DISCONNECT";
@@ -1528,7 +1529,17 @@ void lcdkeypad(void *pvParameters) {
                    }
                 } else if (cur_fld_no == FLD_DATE) {
                    int dd, mm, yy;
-                   if (sscanf(input_buf, "%02d-%02d-%04d", &dd, &mm, &yy) == 3) {
+                   // v7.03 (audit M-1): a typo (45-13-2026, 31-02) went to the RTC unchecked; the
+                   // RTC then read as invalid and a unit with no signal stopped logging
+                   static const int dim[12] = {31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+                   const bool ok = sscanf(input_buf, "%02d-%02d-%04d", &dd, &mm, &yy) == 3 &&
+                                   yy >= 2025 && yy <= 2099 && mm >= 1 && mm <= 12 && dd >= 1 &&
+                                   dd <= (mm == 2 && !((yy % 4 == 0 && yy % 100 != 0) || yy % 400 == 0) ? 28 : dim[mm - 1]);
+                   if (!ok) {
+                      strcpy(ui_data[FLD_DATE].bottomRow, "INVALID DATE    ");
+                      show_now = 1;
+                      vTaskDelay(2000 / portTICK_PERIOD_MS); // keep the message up, as the other fields do
+                   } else {
                       portENTER_CRITICAL(&rtcTimeMux);
                        current_day = dd; current_month = mm; current_year = yy;
                        portEXIT_CRITICAL(&rtcTimeMux);
@@ -1539,7 +1550,11 @@ void lcdkeypad(void *pvParameters) {
                    }
                 } else if (cur_fld_no == FLD_TIME) {
                    int hh, mi;
-                   if (sscanf(input_buf, "%02d:%02d", &hh, &mi) == 2) {
+                   if (!(sscanf(input_buf, "%02d:%02d", &hh, &mi) == 2 && hh >= 0 && hh <= 23 && mi >= 0 && mi <= 59)) {
+                      strcpy(ui_data[FLD_TIME].bottomRow, "INVALID TIME    "); // v7.03 (audit M-1)
+                      show_now = 1;
+                      vTaskDelay(2000 / portTICK_PERIOD_MS); // keep the message up, as the other fields do
+                   } else {
                       portENTER_CRITICAL(&rtcTimeMux);
                        current_hour = hh; current_min = mi;
                        portEXIT_CRITICAL(&rtcTimeMux);

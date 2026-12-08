@@ -207,6 +207,7 @@ void scheduler(void *pvParameters) {
       // critical section: ota_confirm_step() reads flash, which must never happen with
       // interrupts off (it tripped the interrupt watchdog on every boot of an OTA image).
       // v6.61: nor are slots stopped by SMS (VARSHA STOP): sending nothing is what was asked for
+      gprs_bat_slot_close(heal_slot_delivered); // v7.03: did a battery try slot deliver?
       if (heal_slot_delivered || low_bat_mode_active || live_post_muted) {
         heal_undelivered_slots = 0;
       } else if (heal_undelivered_slots < 9999) {
@@ -445,7 +446,10 @@ void scheduler(void *pvParameters) {
       // v6.56 H-6: every slot is stored for the backlog. The "every 4th slot try the
       // modem" window was never reached (the brownout gate at TRIGGER_HTTP blocks the
       // network below 3.4 V), and that slot was not queued, so its record was never sent.
-      if (li_bat_val > 0.5f && li_bat_val < 3.4f) {
+      // v7.03: gprs_bat_slot_decide (global_functions.ino): only a believed reading (no divider = not
+      // believed) puts the unit in Survival Mode, and a unit that never showed a real reading tries a
+      // normal slot every 2 h.
+      if (gprs_bat_slot_decide()) {
         __atomic_store_n(&low_bat_mode_active, true, __ATOMIC_RELEASE);
         if (low_bat_skip_count < 9999) low_bat_skip_count++;
         debugln("[PWR] Survival Mode (3.4V): Storing locally, modem off.");
@@ -1345,24 +1349,8 @@ void scheduler(void *pvParameters) {
         fs_locked =
             true; // v5.71 FIX: Track lock state for global release (NEW-3)
 
-        // TIER 1 DATA SANCTITY: Brownout Protection
-        // v6.56 H-6: was 3.4 V, the same as Survival Mode, so a low battery stored
-        // nothing at all although Survival Mode said "Storing locally". A flash write is
-        // a few mA (the modem's 2 A bursts are the brownout risk, and the modem stays off
-        // below 3.4 V): records are kept down to FLASH_WRITE_MIN_V.
-        if (li_bat_val < FLASH_WRITE_MIN_V && li_bat_val > 0.5f) {
-          debugln("[PWR] CRITICAL: Battery too low for flash write. Aborting "
-                  "to prevent brownout/corruption.");
-          portENTER_CRITICAL(&syncMux);
-          signal_strength = SIGNAL_STRENGTH_MISSING_DATA; // Protected inside syncMux
-          schedulerBusy = false;
-          sync_mode = eHttpStop;
-          portEXIT_CRITICAL(&syncMux);
-          data_writing_initiated = 0;
-          xSemaphoreGive(fsMutex);
-          fs_locked = false;
-          goto TRIGGER_HTTP;
-        }
+        // v7.03: no battery check here. The ESP32 runs on its own LFP battery, so a flash write is
+        // safe whatever the GPRS battery reads (was: nothing saved below 3.2 V, FLASH_WRITE_MIN_V).
 
         // TIER 1 DATA SANCTITY: Filesystem Space Protection (Circular Logging)
         // v5.68 FIX: Actually prune old files instead of permanently aborting.
@@ -3223,7 +3211,8 @@ void scheduler(void *pvParameters) {
       // v5.68 FIX: TIER 1 Battery Brownout Gate
       // If we fell through due to low battery, DO NOT allow the network to spin
       // up!
-      if (li_bat_val < 3.4f && li_bat_val > 0.5f) {
+      // v7.03: the slot's Survival Mode decision, not the raw reading (a missing divider reads low)
+      if (__atomic_load_n(&low_bat_mode_active, __ATOMIC_ACQUIRE)) {
         debugln("[PWR] FATAL BROWNOUT GUARD: Network blocked. Sleeping "
                 "immediately to save hardware.");
         portENTER_CRITICAL(&syncMux);
