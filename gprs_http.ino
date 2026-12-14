@@ -2,10 +2,63 @@
 
 
 static bool http_stack_prepare(); // v6.56 M-3 (defined below)
+static bool queue_slot_record();                   // v7.04 (defined below)
+static bool secondary_send_active = false;         // v7.04: dual mode, the copy to server 2 is being sent
+// v7.04: the backlog record that the server answered without accepting, and in how many slots (RTC
+// memory: kept over deep sleep; a restart starts the count again, which only costs more tries)
+static RTC_DATA_ATTR uint32_t bk_strike_key = 0;
+static RTC_DATA_ATTR uint8_t bk_strike_n = 0;
+
+// ---- v7.04 backlog answer handling (bench/tests/test_backlog_strike.cpp builds this block as it is)
+static uint32_t bk_record_key(const char *rec) { // FNV-1a of the record text
+  uint32_t h = 2166136261UL;
+  for (const char *p = rec; *p; p++) {
+    h ^= (uint8_t)*p;
+    h *= 16777619UL;
+  }
+  return h ? h : 1;
+}
+enum { BK_SENT, BK_SKIP, BK_SET_ASIDE, BK_STOP }; // int: the Arduino build's prototypes see no .ino types
+// What the backlog loop does with one record after the send (code: send_at_cmd_data's result as
+// prepare_data_and_send leaves it). delivered_this_slot: something reached the server this slot.
+//   1 sent: pointer moves on (a strike on it is cleared)
+//   2 not a record: skipped
+//   3 rejected outright: set aside at once (v6.56 H-2 skipped it)
+//   4 answered, not accepted: a strike if delivered_this_slot (else the server itself may be failing:
+//     stop, no strike); set aside at the BACKLOG_STRIKES_MAX-th strike, else stop until next slot
+//   0 (no answer): stop, the network failed
+// The strike count is kept for one record at a time (key), so one strike a slot at most: the loop
+// stops after a strike.
+static int bk_answer_action(int code, bool delivered_this_slot, uint32_t key, uint32_t *strike_key,
+                            uint8_t *strike_n) {
+  switch (code) {
+  case 1:
+    if (*strike_key == key) *strike_n = 0;
+    return BK_SENT;
+  case 2:
+    return BK_SKIP;
+  case 3:
+    return BK_SET_ASIDE;
+  case 4:
+    if (!delivered_this_slot) return BK_STOP;
+    if (key != *strike_key) {
+      *strike_key = key;
+      *strike_n = 0;
+    }
+    if (*strike_n < 255) (*strike_n)++;
+    return (*strike_n >= BACKLOG_STRIKES_MAX) ? BK_SET_ASIDE : BK_STOP;
+  default:
+    return BK_STOP;
+  }
+}
+// ---- end of v7.04 backlog answer handling
+static void live_record_not_delivered(const char *why);
 
 void prepare_data_and_send() {
 
   // v5.65 P0: Range guard for server configuration index
+  // v7.04: every return sets success_count; the callers used to read the last send's value
+  success_count = 0;
   if (http_no < 0 || http_no >= (int)(sizeof(httpSet) / sizeof(httpSet[0]))) {
     debugf("[HTTP] FATAL: http_no out of range (%d). Aborting send.\n",
            http_no);
@@ -60,8 +113,10 @@ void prepare_data_and_send() {
     memset(gprs_payload, 0, sizeof(gprs_payload));
 
     if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(5000)) == pdTRUE) {
+      bool day_file_read = false; // v7.04
       File file1 = SPIFFS.open(temp_file, FILE_READ);
       if (file1) {
+        day_file_read = true;
         debug("SPIFF FILE EXISTS ....");
         debugln(temp_file);
         s = file1.size();
@@ -97,10 +152,15 @@ void prepare_data_and_send() {
         debugln("Failed to open temp_file for reading");
       }
       xSemaphoreGive(fsMutex);
-      if (strlen(gprs_payload) < 10)
+      if (strlen(gprs_payload) < 10) {
+        // v7.04: a day file read with no record in it: nothing to send this slot (2, the backlog
+        // still goes). Not opened: 0 (send_http_data then queues the slot's record if it is there).
+        success_count = day_file_read ? 2 : 0;
         return;
+      }
     } else {
       debugln("[FS] Mutex Timeout: Skipping main data read.");
+      success_count = 0; // v7.04: send_http_data queues the slot's record
       return;
     }
   }
@@ -243,6 +303,7 @@ void prepare_data_and_send() {
   // filename
   if (strlen(ftp_station) == 0) {
     debugln("[FTP] Skip: ftp_station (Station ID) not configured.");
+    success_count = 0; // v7.04: kept for the backlog, not dropped
     return;
   }
   sample_WD[3] = 0; // AG1
@@ -267,10 +328,10 @@ void prepare_data_and_send() {
   // SPIFFS record and reflects the actual signal at the time of recording.
   // Overwriting with the current signal_lvl would corrupt historical signal
   // values in every backlog record sent to the server database.
-  if (data_mode == eCurrentData) {
-    temp_sig =
-        signal_lvl; // v6.75: Use actual live signal level for current slot
-  }
+  // v7.04 (user: a record sent twice must carry the same values): the current record is sent with the
+  // signal stored in it as well (taken from the live signal when the record was made, scheduler
+  // [FTP-04]). It used to be swapped for the signal at send time, so when a send that the server had
+  // stored was sent again from the backlog (its answer lost), the two copies differed.
 
   // v5.50: BOGUS DATA GUARD — After DELETE DATA all SPIFFS files are wiped.
   // On the next boot, signature.txt is recreated as "0000-00-00,00:00"
@@ -502,7 +563,10 @@ void prepare_data_and_send() {
   // retries (the answer won't change). Backlog: returned as 3 and skipped by the
   // backlog loop. Current record: stored to the backlog below for one more try
   // after the clock correction made on the rejection.
-  bool server_rejected = (success_count == 3);
+  // v7.04: 4 = the server answered but did not accept it (an HTTP error, a reply it does not
+  // know): the network works, so no radio reset either (each reset used to post the record again).
+  // Current record: to the backlog below. Backlog: a strike (send_http_data).
+  bool server_rejected = (success_count == 3 || success_count == 4);
   if (server_rejected && data_mode != eUnsentData) {
     success_count = 0;
   }
@@ -678,7 +742,9 @@ void prepare_data_and_send() {
         }
         // rate on weak/noisy networks, as this is already a retry cycle.
         success_count = send_at_cmd_data(http_data, true);
-        if (success_count == 3) success_count = 0; // v6.56 H-2: rejected on retry: store to backlog below
+        // v6.56 H-2 / v7.04: answered, not accepted. Current record: stored to the backlog below.
+        // Backlog record: 3/4 kept, so the backlog loop sets it aside or counts a strike.
+        if ((success_count == 3 || success_count == 4) && data_mode != eUnsentData) success_count = 0;
 
         // v5.63: Tower Cooldown. Airtel towers need ~3s to clear previous
         // socket before accepting a new rapid-fire request in a backlog loop.
@@ -756,7 +822,7 @@ void prepare_data_and_send() {
       debugf1(" | Present: %d", diag_http_present_fails);
       debugf1(" | CumMth: %d\n", diag_http_cum_fails);
 
-      if (data_mode == eCurrentData) {
+      if (data_mode == eCurrentData && !secondary_send_active) { // v7.04: not for server 2 (dual mode)
         // v6.56 H-7: the record queued here is built only from this send's own
         // snapshot (temp_*/sample_*, parsed from the slot's stored line). It used to be
         // the scheduler's globals (append_text for TWS/TWS-RF, inst_rf/cum_rf for TRG),
@@ -841,6 +907,21 @@ void prepare_data_and_send() {
         debugln(ftpappend_text);
 #endif
 
+        // v7.04 (user: a record sent twice must carry the same values): the backlog copy is the stored
+        // line this send read from the day file (gprs_payload, checked above to be this slot's), as it
+        // is, not one rebuilt from the parsed numbers, so a resend is the same record character for
+        // character. The rebuilt one stays only if that line is not usable.
+        {
+          char stored[record_length + 32];
+          if (strlen(gprs_payload) < sizeof(stored) - 3) {
+            snprintf(stored, sizeof(stored), "%s", gprs_payload);
+            trim_whitespace(stored);
+            if (strlen(stored) >= 10 && atoi(stored) == temp_sampleNo) {
+              snprintf(current_record, sizeof(current_record), "%s\r\n", stored);
+            }
+          }
+        }
+
         vTaskDelay(100 / portTICK_PERIOD_MS);
 
         // SMART RECOVERY: If data fails for 4 consecutive slots (~1 hour),
@@ -852,7 +933,8 @@ void prepare_data_and_send() {
         // Rule 19.
         // v6.56 M-1: every 4th failure in a row, and the count is kept (it was reset to
         // 0 here, so nothing that waits for a longer streak could ever see one).
-        if (diag_consecutive_http_fails > 0 && diag_consecutive_http_fails % 4 == 0) {
+        // v7.04: not when the server answered (3/4): the modem and the network work
+        if (!server_rejected && diag_consecutive_http_fails > 0 && diag_consecutive_http_fails % 4 == 0) {
           debugln("[RECOVERY] 4 Consecutive HTTP Fail Slots (Zombie Bearer). "
                   "Hard Resetting Modem...");
           SerialSIT.println("AT+HTTPTERM");
@@ -869,37 +951,33 @@ void prepare_data_and_send() {
         memset(finalBuffer, 0, sizeof(finalBuffer));
 
         // SYSTEM 0 BACKLOG APPEND handled above in unified TWS pattern v7.70
+        // v7.04: marked queued only when the whole record was written (it used to be marked even
+        // when the lock or the file open failed: the record was then never queued by anyone).
+        // If it is not queued here, send_http_data queues it from the day file.
 #if SYSTEM == 0
         if (last_unsent_sampleNo !=
             temp_sampleNo) { // v5.72 Dedup guard; v6.56 H-7: this record's own slot
           if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(5000)) == pdTRUE) {
             snprintf(unsent_file, sizeof(unsent_file), "/unsent.txt");
-            File file2 = SPIFFS.open(unsent_file, FILE_APPEND);
-            if (file2) {
-              file2.print(
-                  current_record); // Fixed: current_record is the buffer
-              file2.close();
-            }
+            if (backlog_append_locked(current_record)) last_unsent_sampleNo = temp_sampleNo;
             xSemaphoreGive(fsMutex);
+          } else {
+            debugln("[HTTP] fsMutex busy: record not queued here.");
           }
-          last_unsent_sampleNo = temp_sampleNo;
         }
 #endif
 
 #if SYSTEM == 1
         strncpy(finalBuffer, ftpappend_text, sizeof(finalBuffer) - 1);
         finalBuffer[sizeof(finalBuffer) - 1] = '\0';
-        if (last_ftp_unsent_sampleNo != temp_sampleNo &&
-            last_unsent_sampleNo != temp_sampleNo) {
+        if (last_unsent_sampleNo != temp_sampleNo) {
           if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(5000)) == pdTRUE) {
             snprintf(unsent_file, sizeof(unsent_file), "/unsent.txt");
-            File file2 = SPIFFS.open(unsent_file, FILE_APPEND);
-            if (file2) {
-              file2.print(current_record); // v6.56 H-7 (was append_text)
-              file2.close();
-              last_unsent_sampleNo = temp_sampleNo;
-            }
+            // v6.56 H-7 (was append_text); v7.04: whole record checked (backlog_append_locked)
+            if (backlog_append_locked(current_record)) last_unsent_sampleNo = temp_sampleNo;
             xSemaphoreGive(fsMutex);
+          } else {
+            debugln("[HTTP] fsMutex busy: record not queued here.");
           }
         } else {
           debugln("[HTTP] Record already in backlog. Skipping duplicate.");
@@ -909,17 +987,14 @@ void prepare_data_and_send() {
 #if (SYSTEM == 2 || SYSTEM == 3)
         strncpy(finalBuffer, ftpappend_text, sizeof(finalBuffer) - 1);
         finalBuffer[sizeof(finalBuffer) - 1] = '\0';
-        if (last_ftp_unsent_sampleNo != temp_sampleNo &&
-            last_unsent_sampleNo != temp_sampleNo) {
+        if (last_unsent_sampleNo != temp_sampleNo) {
           if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(5000)) == pdTRUE) {
             snprintf(unsent_file, sizeof(unsent_file), "/unsent.txt");
-            File file2 = SPIFFS.open(unsent_file, FILE_APPEND);
-            if (file2) {
-              file2.print(current_record); // v6.56 H-7 (was append_text)
-              file2.close();
-              last_unsent_sampleNo = temp_sampleNo;
-            }
+            // v6.56 H-7 (was append_text); v7.04: whole record checked (backlog_append_locked)
+            if (backlog_append_locked(current_record)) last_unsent_sampleNo = temp_sampleNo;
             xSemaphoreGive(fsMutex);
+          } else {
+            debugln("[HTTP] fsMutex busy: record not queued here.");
           }
         } else {
           debugln("[HTTP] Record already in backlog. Skipping duplicate.");
@@ -989,6 +1064,7 @@ void send_http_data() {
   if (live_post_muted) {
     // VARSHA STOP: nothing sent or queued; the SIM is still read so VARSHA RESUME can come
     debugln("[GPRS] Sending stopped by SMS (VARSHA STOP): nothing sent. Reading SMS only.");
+    success_count = 2; // v7.04: nothing to send (was the last send's value)
     portENTER_CRITICAL(&syncMux);
     sync_mode = eSMSStart;
     portEXIT_CRITICAL(&syncMux);
@@ -998,6 +1074,9 @@ void send_http_data() {
   if (xSemaphoreTake(modemMutex, pdMS_TO_TICKS(15000)) != pdTRUE) {
     debugln("[GPRS] Error: Modem Mutex Timeout - deferring HTTP send");
     diag_modem_mutex_fails++;
+    // v7.04: the record goes to the backlog ("deferred" used to mean: left in the day file only)
+    success_count = 0;
+    live_record_not_delivered("MODEM_BUSY");
     return;
   }
   set_sys_status("SENDING HTTP");
@@ -1120,6 +1199,14 @@ void send_http_data() {
       debugln("[GPRS] FATAL: Full bearer recovery failed. Aborting HTTP send.");
       if (is_server2_override && http_no >= 0) httpSet[http_no] = primary_backup;
       xSemaphoreGive(modemMutex);
+      // v7.04: the slot's record goes to the backlog (it used to stay in the day file only: never
+      // sent), and the SIM is read as in every slot (SMS needs no data connection)
+      success_count = 0;
+      live_record_not_delivered("NO_BEARER");
+      portENTER_CRITICAL(&syncMux);
+      sync_mode = eSMSStart;
+      portEXIT_CRITICAL(&syncMux);
+      send_sms();
       return;
     }
   }
@@ -1166,6 +1253,12 @@ void send_http_data() {
   debugln();
   data_mode = eCurrentData; // Set the data mode
   prepare_data_and_send();
+  // v7.04: not delivered: the record must be in the backlog. prepare_data_and_send queues it when its
+  // retries give up; on its early returns (file lock busy, no station ID) and if that write failed,
+  // nothing did. queue_slot_record does nothing if it is queued already.
+  if (success_count == 0) {
+    queue_slot_record();
+  }
 
   // v7.02: 2 = this slot has no record to send (its write was aborted): the backlog still goes
   const bool current_sent = (success_count == 1);
@@ -1212,7 +1305,14 @@ void send_http_data() {
       debugln("[GPRS] Dual Broadcast Mode: Transmitting to Secondary Server 2...");
       struct http_params orig_params = httpSet[http_no];
       httpSet[http_no] = secondaryServer;
+      // v7.04: the second server's result must not replace the first's (the caller read a failure
+      // here as the slot's record not delivered), and a failure there must not queue the record
+      // for the backlog, which goes to the first server (it has it already)
+      const int primary_result = success_count;
+      secondary_send_active = true;
       prepare_data_and_send();
+      secondary_send_active = false;
+      success_count = primary_result;
       httpSet[http_no] = orig_params; // Restore primary profile
     }
    } // v7.02: end of if (current_sent)
@@ -1431,6 +1531,10 @@ void send_http_data() {
 
         backlog_processed_count++;
 
+        // v7.04: the record as read, kept for a set-aside (the send uses gprs_payload)
+        static char bk_rec[256]; // a record is under 100 bytes; a longer line is cut here only
+        snprintf(bk_rec, sizeof(bk_rec), "%s", gprs_payload);
+
         // Set the data mode
         data_mode = eUnsentData;
         char bk_buf[17];
@@ -1441,7 +1545,10 @@ void send_http_data() {
 
         // v5.82 LTS: Atomic update MUST happen after the send attempt ONLY IF
         // SUCCESSFUL.
-        if (success_count == 1) {
+        // v7.04: what to do with the record (bk_answer_action, above)
+        const int bk_act = bk_answer_action(success_count, heal_slot_delivered, bk_record_key(bk_rec),
+                                                    &bk_strike_key, &bk_strike_n);
+        if (bk_act == BK_SENT) {
           advance_backlog_pointer(next_record_pos, cut_at_fetch);
 
           int updated_remaining = current_remaining - 1;
@@ -1453,21 +1560,36 @@ void send_http_data() {
           draw_current_page();
           debugf("[Backlog] Record #%d sent OK! Remaining backlog: %d\n",
                  backlog_processed_count, updated_remaining);
-        } else if (success_count == 2) {
+        } else if (bk_act == BK_SKIP) {
           // v7.02: the line is not a record (cut/garbled in flash). It used to stop the loop
           // here as if the network had failed, at the same line every slot: the whole backlog
           // behind it was never sent. Skip it.
           debugf("[Backlog] Record #%d is not a valid record. Skipping it.\n",
                  backlog_processed_count);
           advance_backlog_pointer(next_record_pos, cut_at_fetch);
-        } else if (success_count == 3) {
-          // v6.56 H-2: The server answered and rejected this record. The current
-          // record was accepted this session (the backlog only runs after that), so
-          // the endpoint and key are good: this record itself is refused. Move past
-          // it so one refused record can't block the whole queue.
-          debugf("[Backlog] Record #%d REJECTED by the server. Skipping it.\n",
-                 backlog_processed_count);
-          advance_backlog_pointer(next_record_pos, cut_at_fetch);
+        } else if (bk_act == BK_SET_ASIDE) {
+          // v6.56 H-2: The server answered and rejected this record. The current record was accepted
+          // this session (the backlog only runs after that), so the endpoint and key are good: this
+          // record itself is refused. Move past it so one refused record can't block the whole queue.
+          // v7.04: also a record answered without being accepted BACKLOG_STRIKES_MAX slots running
+          // (it used to stop the backlog at the same record in every slot, for good). Kept in
+          // /rejected.txt: none is deleted.
+          debugf("[Backlog] Record #%d %s: moved to /rejected.txt, the queue goes on.\n", backlog_processed_count,
+                 success_count == 3 ? "REJECTED by the server" : "not accepted by the server in 3 slots");
+          if (!backlog_set_aside(bk_rec, next_record_pos, cut_at_fetch)) {
+            break; // fsMutex busy: read again next slot
+          }
+          bk_strike_key = 0;
+          bk_strike_n = 0;
+        } else if (success_count == 4) {
+          if (heal_slot_delivered) {
+            debugf("[Backlog] Record #%d not accepted by the server (%s): strike %d of %d, retried next slot.\n",
+                   backlog_processed_count, diag_http_fail_reason, bk_strike_n, BACKLOG_STRIKES_MAX);
+          } else {
+            debugf("[Backlog] Record #%d not accepted (%s) and nothing reached the server this slot: retried "
+                   "next slot (no strike).\n", backlog_processed_count, diag_http_fail_reason);
+          }
+          break;
         } else {
           debugf("[Backlog] Record #%d FAILED! Halting backlog loop for retry "
                  "next cycle.\n",
@@ -1511,8 +1633,7 @@ void send_http_data() {
           SPIFFS.remove(unsent_file);
           SPIFFS.remove("/unsent_pointer.txt");
           unsent_pointer_count = 0;
-          diag_backlog_total = 0;
-          get_total_backlogs(true);
+          diag_backlog_total = 0; // v7.04: no recount here (it took fsMutex, held already: a 5 s wait)
           snprintf(ui_data[FLD_HTTP_FAILS].bottomRow,
                    sizeof(ui_data[FLD_HTTP_FAILS].bottomRow), "P:%d C:%d B:0",
                    diag_http_present_fails, diag_http_cum_fails);
@@ -1702,6 +1823,7 @@ int send_at_cmd_data(char *payload, bool robust) {
     srvDomain
   };
 
+  bool m1_answered = false; // v7.04: the server answered (not accepted) on the IP route
   for (int h = 0; h < 2; h++) {
     const char *connHost = hosts[h];
     if (connHost == NULL || connHost[0] == '\0') continue;
@@ -1800,13 +1922,26 @@ int send_at_cmd_data(char *payload, bool robust) {
           }
           SerialSIT.println("AT+CIPCLOSE=0");
           waitForResponse("OK", 2000);
-          return srv_rejected ? 3 : 0; // 3 = rejected by the server (see prepare_data_and_send)
+          if (srv_rejected) return 3; // 3 = rejected by the server (see prepare_data_and_send)
+          // v7.04: 4 = answered but not accepted (an HTTP error page, a duplicate page). It used to be
+          // 0, a network failure: the record was posted again and again, and a backlog record that
+          // got this answer stopped the backlog at the same place every slot. An answer on the IP
+          // route gets one try by name first (an old IP may now be another server).
+          if (h == 0 && strcmp(hosts[0], hosts[1]) != 0 && hosts[1][0] != '\0') {
+            m1_answered = true;
+            continue;
+          }
+          return 4;
         }
       }
       SerialSIT.println("AT+CIPCLOSE=0");
       waitForResponse("OK", 2000);
     }
   }
+
+  // v7.04: the IP route answered and the name could not be reached: that answer stands (Method 2
+  // would only post the record once more)
+  if (m1_answered) return 4;
 
   // --- METHOD 2: FALLBACK TO HIGH-LEVEL AT+HTTPINIT STACK ---
   debugln("[HTTP] TCP Socket POST unconfirmed. Trying High-Level AT+HTTPINIT fallback...");
@@ -1874,14 +2009,31 @@ int send_at_cmd_data(char *payload, bool robust) {
     return 0;
   }
 
+  // v7.04: the wait above returns as soon as "+HTTPACTION:" is in; the status and length after it may
+  // still be on the way. Read on until that line has ended (1 s at most), or a 200 that came in two
+  // pieces is taken for a failure and the record is posted again.
+  {
+    const uint32_t t_line = millis();
+    while (millis() - t_line < 1000) {
+      const char *ha = strstr(modem_response_buf, "+HTTPACTION:");
+      if (ha && strchr(ha, '\n')) break;
+      waitForResponseNoFlush("\n", 50);
+    }
+  }
   const char *response = strstr(modem_response_buf, "+HTTPACTION:");
   if (response == NULL) {
     return 0;
   }
   debugf("[HTTP] Response of AT+HTTPACTION=1 is: %s\n", response);
 
-  if (strstr(response, "200") == NULL && strstr(response, "201") == NULL &&
-      strstr(response, "202") == NULL) {
+  // v7.04: the status is the field after the first comma ("+HTTPACTION: 1,500,1200": the old
+  // search for "200" anywhere took this 500 for a 200 because of the length 1200)
+  int action_status = -1;
+  {
+    const char *c1 = strchr(response, ',');
+    if (c1) action_status = atoi(c1 + 1);
+  }
+  if (action_status < 200 || action_status > 202) {
     // v5.45: Extract error code from +HTTPACTION: prefix ONLY.
     // Old method searched the whole buffer from comma1[INFO]comma2, which
     // picked up commas inside +CGEV: ME PDN ACT 8,0 URCs that rode in on the
@@ -1931,6 +2083,14 @@ int send_at_cmd_data(char *payload, bool robust) {
       __atomic_store_n(&diag_http_zombie_count, 0,
                        __ATOMIC_SEQ_CST); // Reset on other errors
     }
+    // v7.04: an HTTP status from the server (not the modem's own 6xx/7xx network codes): the server
+    // answered and did not accept the record (4, see Method 1)
+    if (action_status >= 100 && action_status < 600) {
+      debugf("[HTTP] Server answered HTTP %d (Method 2).\n", action_status);
+      SerialSIT.println("AT+HTTPTERM");
+      waitForResponse("OK", 1000);
+      return 4;
+    }
     // ISSUE-M3 fix v5.65: Do NOT increment diag_daily_http_fails here.
     // prepare_data_and_send() (the caller) increments it at line ~1155.
     // Incrementing here too caused every failure to be counted twice,
@@ -1946,6 +2106,7 @@ int send_at_cmd_data(char *payload, bool robust) {
             sizeof(captured_http_headers) - 1);
   }
 
+  bool body_read = true; // v7.04
   SerialSIT.println("AT+HTTPREAD=0,512");
   if (!waitForResponse("+HTTPREAD:", 10000)) {
     debugln("[GPRS] Param-READ failed. Retrying with breather...");
@@ -1953,6 +2114,7 @@ int send_at_cmd_data(char *payload, bool robust) {
     SerialSIT.println("AT+HTTPREAD");
     if (!waitForResponse("+HTTPREAD:", 10000)) {
       debugln("[GPRS] Final RAW READ failed.");
+      body_read = false;
     }
   }
 
@@ -1984,7 +2146,12 @@ int send_at_cmd_data(char *payload, bool robust) {
                      strstr(payload_ptr, "\"status\":\"OK\"") != NULL ||
                      strstr(payload_ptr, "\"status\":200") != NULL);
 
-  bool success = is_success && !is_rejected && !is_invalid;
+  // v7.04: the same rule as Method 1: HTTP 2xx (checked above) with no rejection in the body is
+  // delivered. A success word was required here too, so a 2xx with any other body counted as "not
+  // accepted" and the record could be set aside although the server had stored it. A body that
+  // could not be read at all is left unknown (0: sent again; a duplicate at worst, never a loss).
+  (void)is_success;
+  bool success = body_read && !is_rejected && !is_invalid;
 
   if (success) {
     debugln("GPRS SEND : It is a Success");
@@ -2114,68 +2281,76 @@ int send_at_cmd_data(char *payload, bool robust) {
     strncpy(diag_http_fail_reason, "SRV_ERR",
             sizeof(diag_http_fail_reason) - 1);
     diag_http_fail_reason[sizeof(diag_http_fail_reason) - 1] = '\0';
-    return 0;
+    // v7.04: as Method 1: 3 = rejected outright, 4 = answered but not accepted, 0 = the answer could
+    // not be read (it may not have arrived)
+    if (is_rejected || is_invalid) {
+      strncpy(diag_http_fail_reason, "REJECTED", sizeof(diag_http_fail_reason) - 1);
+      return 3;
+    }
+    return body_read ? 4 : 0;
   }
 }
 
-void store_current_unsent_data() {
-  // v5.75 FIX: [H-02] Torn sampleNo Dedup Guard
-  // Calculate atomic snapshot to prevent slot-transition tearing during double
-  // evaluation.
+// v7.04: this slot's own record queued for the backlog, read back from the day file and checked to be
+// THIS slot's (v7.02: /lastrecorded_<stn>.txt could hold yesterday's 08:30 filler or the previous slot).
+// Nothing if it is queued already (last_unsent_sampleNo). True when it is in the backlog. Takes fsMutex
+// once for the read and the write. Used by the weak-signal store and by send_http_data whenever the
+// slot's record was not delivered and not queued (modem busy, no bearer, a failed queue write).
+static bool queue_slot_record() {
+  // v5.75 FIX: [H-02] Torn sampleNo Dedup Guard: one snapshot of the slot
   int snap_sampleNo;
   portENTER_CRITICAL(&syncMux);
   snap_sampleNo = sampleNo;
   portEXIT_CRITICAL(&syncMux);
-
-  // v7.02: this slot's record is taken from the day file and checked to be THIS slot's. It came
-  // from /lastrecorded_<stn>.txt, written from the scheduler's last formatted line: at the first
-  // slot of a day that is yesterday's 08:30 gap filler (the previous-day fill runs after today's
-  // record), and after an aborted write it is the previous slot's record. That went to the
-  // backlog in place of this slot's record, which never reached the server.
-  char cleanData[160] = {0};
-  if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(5000)) == pdTRUE) {
-    File f = SPIFFS.open(cur_file, FILE_READ);
-    if (f) {
-      char buf[256];
-      const size_t fs = f.size(), ra = 3 * (size_t)record_length;
-      const size_t off = fs > ra ? fs - ra : 0;
-      f.seek(off);
-      const int n = f.readBytes(buf, sizeof(buf) - 1);
-      buf[n > 0 ? n : 0] = '\0';
-      f.close();
-      if (pick_last_record(buf, off == 0, RECORD_COMMAS) && atoi(buf) == snap_sampleNo) {
-        strncpy(cleanData, buf, sizeof(cleanData) - 1);
-      }
-    }
-    xSemaphoreGive(fsMutex);
-  } else {
-    debugln("[SPIFFS] Mutex Timeout on read. Aborting store.");
-    return;
+  if (last_unsent_sampleNo == snap_sampleNo) {
+    debugln("[STORE] Slot record already in the backlog.");
+    return true;
   }
-  trim_whitespace(cleanData);
-  if (cleanData[0] == '\0') {
+  if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(5000)) != pdTRUE) {
+    debugln("[STORE] [ERR] fsMutex busy: slot record not queued.");
+    return false;
+  }
+  char line[164] = {0};
+  File f = SPIFFS.open(cur_file, FILE_READ);
+  if (f) {
+    char buf[256];
+    const size_t fs = f.size(), ra = 3 * (size_t)record_length;
+    const size_t off = fs > ra ? fs - ra : 0;
+    f.seek(off);
+    const int n = f.readBytes(buf, sizeof(buf) - 1);
+    buf[n > 0 ? n : 0] = '\0';
+    f.close();
+    if (pick_last_record(buf, off == 0, RECORD_COMMAS) && atoi(buf) == snap_sampleNo) {
+      strncpy(line, buf, sizeof(line) - 3);
+    }
+  }
+  trim_whitespace(line);
+  bool queued = false;
+  if (line[0] == '\0') {
     debugf("[STORE] No record of slot %d in the day file: nothing queued.\n", snap_sampleNo);
-  }
-
-  snprintf(unsent_file, sizeof(unsent_file), "/unsent.txt");
-  if (last_unsent_sampleNo != snap_sampleNo) { // v5.75: Atomic Dedup
-    if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(5000)) == pdTRUE) {
-      pruneFile(unsent_file, (BACKLOG_MAX_RECORDS * record_length), true);
-      File file2 = SPIFFS.open(unsent_file, FILE_APPEND);
-      if (file2) {
-        if (strlen(cleanData) > 0) {
-          file2.print(cleanData); // v5.75: Explicitly print (Fixed H-06)
-          file2.print("\r\n");
-          if (diag_backlog_total < 999999)
-            diag_backlog_total++; // v5.65 P3: Increment total backlog counter
-                                  // for health report
-        }
-        file2.close();
-        last_unsent_sampleNo = snap_sampleNo;
-      }
-      xSemaphoreGive(fsMutex);
+  } else {
+    strcat(line, "\r\n");
+    snprintf(unsent_file, sizeof(unsent_file), "/unsent.txt");
+    queued = backlog_append_locked(line);
+    if (queued) {
+      last_unsent_sampleNo = snap_sampleNo;
+      debugf("[STORE] Slot %d queued for the backlog.\n", snap_sampleNo);
     }
   }
+  xSemaphoreGive(fsMutex);
+  return queued;
+}
+
+// v7.04: the slot's record was not delivered: queued (if it was not), and counted as a failed live send
+static void live_record_not_delivered(const char *why) {
+  if (!queue_slot_record()) {
+    debugln("[STORE] [ERR] Slot record is in the day file only (not in the backlog).");
+  }
+  health_note_failed(why);
+}
+
+void store_current_unsent_data() {
+  queue_slot_record(); // v7.04: one reader/writer (was inline here; marked queued even when nothing was written)
 
   // v5.50: Update HTTP fail counters
   if (current_month > 0 && diag_cum_fail_reset_month != current_month) {

@@ -119,17 +119,13 @@ extern RTC_DATA_ATTR uint8_t ulp_code_reserve[2092];
 
 // CHANGE THESE FOR DIFFERENT SYSTEMS
 // Function Prototypes for Cross-File Visibility
-void graceful_modem_shutdown();
+bool graceful_modem_shutdown(); // v7.04: false = modem busy, left on
 void start_deep_sleep();
 void flushSerialSIT();
-void drainUntilQuiet(unsigned long maxWaitMs = 1500);
 bool verify_bearer_or_recover();
 int send_at_cmd_data(char *payload, bool robust);
 void get_signal_strength();
-void analyzeFileHealth(uint32_t *mask, int *outNetCount, bool *hasUnresolvedPD,
-                       bool *hasUnresolvedNDM);
 void reconstructSentMasks(bool alreadyLocked = false);
-void markFileAsDelivered(const char *fileName, bool alreadyLocked = false);
 void convert_gmt_to_ist(struct tm *gmt_time);
 void sync_rtc_from_server_tm(const char *body, bool is_ntp);
 void reset_all_diagnostics();
@@ -193,14 +189,17 @@ void health_report_sent();
 // Some field units have no divider on the GPRS battery pin: it then reads a meaningless low value.
 // A reading is believed only if a Li-ion can give it: below 2.5 V or above 4.5 V never (no divider /
 // bad reading): blocks nothing.
-// A unit that has shown real readings (GPRS_BAT_REAL_* below, kept in NVS) has a divider: below 3.4 V
-// it stays in Survival Mode. One that has not may have no divider: in Survival Mode it tries a normal
-// slot at once (its
-// first low slot) and then every GPRS_BAT_TRY_EVERY slots; if one delivers, the reading is not believed
-// for the rest of the day.
+// Below 3.4 V (believed) the unit is in Survival Mode, but every unit tries a normal slot at once (its
+// first low slot) and then every GPRS_BAT_TRY_EVERY slots (v7.04: also a unit marked "divider fitted":
+// a pin with nothing on it can read steady and earn that mark, and it then never sent again).
+// On a unit not marked (GPRS_BAT_REAL_* below, kept in NVS) a try that delivers means the reading is
+// not believed for the rest of the day. On a marked unit Survival Mode carries on: one send of the
+// slot and the backlog every 2 h, so data is at most 2 h late whatever the pin reads.
+// v7.04: no battery check at all for SMS replies, OTA or the SD card install, and a slot that the OTA
+// needs (ota_wants_slot) is never a Survival Mode slot.
 #define GPRS_BAT_MIN_REAL_V 2.5f
 #define GPRS_BAT_MAX_REAL_V 4.5f
-#define GPRS_BAT_LOW_V 3.4f            // Survival Mode, status SMS, GPS SMS
+#define GPRS_BAT_LOW_V 3.4f            // Survival Mode
 #define GPRS_BAT_REAL_FROM_V 3.4f      // a reading in REAL_FROM..REAL_TO for REAL_RUN slots in a row:
 #define GPRS_BAT_REAL_TO_V 4.3f        //   the unit has a divider (kept in NVS for good)
 #define GPRS_BAT_REAL_RUN 3
@@ -209,8 +208,8 @@ void health_report_sent();
 extern float li_bat_spread;
 #define GPRS_BAT_TRY_EVERY 8           // 2 h
 bool gprs_bat_below(float limit);      // the GPRS battery is believed and below limit
-bool gprs_bat_low_for_sms();           // status / GPS SMS: low on a unit known to have a divider
-bool gprs_bat_low_known(float limit);  // below limit on a unit known to have a divider
+bool gprs_bat_low_known(float limit);  // below limit on a unit known to have a divider (warnings only)
+bool ota_wants_slot(int slot);         // v7.04: this slot's OTA work needs the modem (ota_esp.ino)
 void gprs_bat_load();                  // setup(): NVS state
 bool gprs_bat_slot_decide();           // scheduler, once a slot: true = Survival Mode this slot
 void gprs_bat_slot_close(bool delivered); // scheduler, start of the next slot
@@ -226,6 +225,14 @@ void gprs_bat_slot_close(bool delivered); // scheduler, start of the next slot
 #define BACKLOG_STOP_BEFORE_SLOT_S 300
 #define BACKLOG_MAX_PER_SLOT 96
 #define BACKLOG_FULL_DRAIN_MIN_V 3.7f
+// v7.04: a backlog record the server answers but does not accept (HTTP error, an unknown reply:
+// send_at_cmd_data returns 4) gets a strike, once a slot. After BACKLOG_STRIKES_MAX slots it is moved
+// to /rejected.txt and the queue goes on. Before 7.04 such a record stopped the queue at the same
+// place every slot, for good. Records the server rejects outright (3) go there at once.
+#define BACKLOG_STRIKES_MAX 3
+#define BACKLOG_REJECTED_MAX_BYTES 16384   // /rejected.txt + /rejected_old.txt: at most 2 x this
+bool backlog_append_locked(const char *line);   // global_functions.ino; caller holds fsMutex
+bool backlog_set_aside(const char *rec, long next_record_pos, long cut_at_fetch);
 #define RECORD_LENGTH_TWSRP 71 // SYSTEM == 3 (NN,YYYY-MM-DD,HH:MM,RR.RR,TT.T,HHH.H,WW.W,DDD,PPPP.PP,SSSY,BB.BB\r\n) => 69 + 2 = 71
 
 // Sample number constants
@@ -295,8 +302,6 @@ extern char modem_response_buf[2048]; // v6.0 Zero-Heap GPRS Buffer
 extern char gprs_payload[2048];       // v6.0 Transmission Payload Buffer (Standardized v5.82 (Golden Master))
 extern int gprs_payload_len;
 
-extern portMUX_TYPE timerMux0;
-extern portMUX_TYPE timerMux1;
 extern portMUX_TYPE timerMux2;
 extern portMUX_TYPE windMux;
 extern portMUX_TYPE rtcTimeMux;
@@ -380,6 +385,8 @@ extern volatile bool health_in_progress;
 extern volatile bool primary_data_delivered;
 extern volatile RTC_DATA_ATTR bool skip_primary_http;
 extern volatile bool sleep_sequence_active;    // v5.77: Sleep Gate signal
+extern volatile uint32_t key_press_ms;          // v7.04: last real key press (keypad task)
+extern volatile bool lcd_reassert;             // v7.04: redraw the screen after a cancelled sleep
 extern RTC_DATA_ATTR int rtc_daily_sync_count; // v5.77: Daily sync retry cap
 extern volatile bool force_delete_data;
 // v5.87: ota_writing_active deduplicated (defined at line 84)
@@ -505,7 +512,6 @@ extern RTC_DATA_ATTR bool diag_rain_calc_invalid;
 extern RTC_DATA_ATTR bool diag_rain_reset;
 extern RTC_DATA_ATTR bool diag_wd_fail; // v5.59: WD Disconnection tracker
 extern RTC_DATA_ATTR int diag_consecutive_http_fails;
-extern RTC_DATA_ATTR int last_ftp_unsent_sampleNo;
 extern RTC_DATA_ATTR int diag_daily_http_fails; // Total failures today
 extern RTC_DATA_ATTR int diag_http_present_fails;
 extern RTC_DATA_ATTR int diag_http_cum_fails;
@@ -635,7 +641,6 @@ extern RTC_DATA_ATTR bool pending_manual_gps;
 extern volatile char show_now;
 extern volatile int wakeup_reason_is; // ACTIVE: used by all wakeup logic
 extern volatile int lcdkeypad_start;
-extern int wired;
 extern int temp_count_rf, calib_count_rf, calib_flag;
 extern unsigned long last_nuvoton_power_off_time;
 
@@ -682,7 +687,6 @@ void set_rtc_time();
 void set_wakeup_reason();
 // initiate_espnow(), OnDataSent(), OnDataRecv() removed - ESP-NOW disabled
 // (v5.40+)
-void send_at_cmd(char *cmd, char *check, char *spl);
 void resync_time();
 void next_date(int *Nd, int *Nm, int *Ny);
 uint16_t rf_pulses_since_slot(); // v6.56 H-1: live tips since last slot capture
@@ -692,6 +696,9 @@ void ota_confirm_step();
 void ota_slot_step(int slot);
 // v6.56 H-4: backlog pointer helpers (global_functions.ino)
 extern volatile long backlog_cut_total;
+void backlog_wipe_locked();
+int spiffs_wipe_locked(bool (*keep)(const char *path));
+bool spiffs_keep_identity(const char *p);
 void save_unsent_pointer_locked(long ptr);
 long load_unsent_pointer_locked();
 void advance_backlog_pointer(long next_record_pos, long cut_at_fetch);

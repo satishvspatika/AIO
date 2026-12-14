@@ -58,3 +58,47 @@ This file consolidates all structural, security, and hardware stability flaws ac
 19. **Keypad date/time not range-checked (M-1)**: a typo went to the RTC, which then read as invalid; a unit with no signal stopped logging. **[✅ FIXED: lcdkeypad.ino, INVALID DATE / INVALID TIME]**
 
 The audit was targeted (locks, modem flags, sleep, restarts, packet sizes, SMS permissions, registration, sensors, clock setting); the data path was reviewed in full for 7.02. Not yet run on a unit.
+
+---
+
+## ✅ AIO9 7.04 AUDIT (2026-12-14) — FIXED IN 7.04
+
+20. **Backlog stuck behind one record the server answers without accepting**: an HTTP 400/500 or an unknown reply counted as a network failure; the backlog stopped at that record in every slot, for good. **[✅ FIXED: `send_at_cmd_data` returns 4 (answered, not accepted), both methods; the backlog loop gives it a strike once a slot (only when something reached the server that slot) and after `BACKLOG_STRIKES_MAX` (3) moves it to `/rejected.txt` (`backlog_set_aside`, kept, 2 x 16 KB). Outright rejections (3) go there at once. `bk_answer_action`, gprs_http.ino; test bench/tests/test_v704.cpp]**
+21. **Slot record lost when the send never started**: modem lock timeout, bearer recovery failure, and the early returns of `prepare_data_and_send` left the record in the day file only. **[✅ FIXED: `queue_slot_record` / `live_record_not_delivered` (gprs_http.ino); `success_count` set on every return; the SIM is still read when the bearer fails]**
+22. **SMS inbox over 2 KB stopped VARSHA commands for good**. **[✅ FIXED: a list not read to its end is split safely (`sms_split_inbox(.., complete=false)`: only messages followed by the next header), up to 4 a slot handled and deleted; the rest drained off the UART (`sms_drain_list`); `waitForResponseNoFlush` returns when its buffer is full]**
+23. **Crash-loop guard could switch the scheduler or GPRS task off until a power cycle**. **[✅ FIXED: essential tasks are never skipped; after 3 overflows in a row the unit sleeps 15 min (`crash_loop_rest`) and tries again; the stack-overflow hook calls `esp_system_abort` (no `vTaskDelay`/`ESP.restart` in the context switch)]**
+24. **BME fallback never read** (i2cMutex taken twice by the same task). **[✅ FIXED: tempHum.ino]**
+25. **Records marked queued when the write failed** (all backlog writers). **[✅ FIXED: one writer, `backlog_append_locked` (whole line checked); `last_unsent_sampleNo` set only on success]**
+26. **Cycle closed with the slot's send still pending** (race with the scheduler, or modem lock not taken). **[✅ FIXED: gprs_core.ino closes the cycle only when `sync_mode` is not `eHttpBegin`]**
+
+27. **A floating battery pin could keep a unit in Survival Mode for good** (some units have nothing on GPIO33; a steady floating reading could mark the unit "divider fitted", and a marked unit never tried a send). **[✅ FIXED: every unit tries the first low slot and every 8th (`gprs_bat_slot_decide`); on a marked unit a delivered try sends the slot and backlog but Survival Mode carries on; test bench/tests/test_gprs_bat.cpp]**
+28. **Battery checks on updates and SMS** (user: OTA and SD updates with no battery check). **[✅ FIXED: no battery check for SD card install, status/GPS SMS; a slot the OTA needs (`ota_wants_slot`: download, install, trial, check due) is never a Survival Mode slot; "GPRS BATTERY LOW" warning only on marked units]**
+29. **A record sent twice could differ** (user: duplicates are acceptable in the worst case, different data is not). **[✅ FIXED: the live send uses the signal stored in the record (was the signal at send time); a failed live send queues the stored line itself, not one rebuilt from parsed values]**
+30. **Method 2 result line read before it had arrived** (a 200 split in two was taken for a failure and posted again). **[✅ FIXED: reads until the +HTTPACTION line ends, 1 s at most]**
+
+Also in 7.04: server answers (3/4) no longer trigger radio resets or the hourly modem power cycle; Method 2 reads the HTTP status from its own field; dual-server mode keeps the first server's result. Not yet run on a unit.
+
+## ✅ AIO9 7.04 FULL REVIEW (2026-12-14, user: "check everything including all the loops ... remove stale code ... production worthy")
+
+31. **Fixed in the line-by-line review** (not yet run on a unit):
+   - Flash-full cleanup never deleted anything (core 3.x `File::name()` has no leading "/"): scheduler.ino adds it.
+   - Previous-day gap-fill records set the duplicate mark, so today's record of the same slot number was skipped: they no longer set it.
+   - Keypad/SMS jobs could overwrite a slot's pending send (`eHttpBegin`): `manual_mode_set`, sms_remote.ino, gprs_core.ino never overwrite it; an SMS refused while the modem was busy no longer leaves `eSMSStart` (an unrequested status SMS later).
+   - CLEAR BACKLOG / DELETE DATA / station-ID or resolution wipes: `backlog_wipe_locked` (pointer cut counted) and `spiffs_wipe_locked` (collect names, then delete: deleting while walking skipped files).
+   - Method 2 delivered rule is now the same as Method 1 (2xx, no rejection); no backlog recount under the file lock after a send (5 s self-stall).
+   - CLBS (GPS) answers only set the clock; they no longer rewrite last-record / signature files.
+   - rf_res NVS and files written only when the value changes (was every wake).
+   - Boot-time install of /firmware.bin from SPIFFS removed (would install old firmware); leftovers deleted.
+   - Mutexes: no stray give after create; a mutex that cannot be created restarts the unit; scheduler/gprs/rtc task creation is checked.
+   - Modem: after a radio refresh the SIM and registration waits now ask (`AT+CPIN?`, `AT+CREG?`; before, nothing was asked and the last activation never ran); APN profile CID 1 written only when it differs, CID 8/9 cleared only when set, the SIM forbidden-network list written once a day at most (all were every slot: modem/SIM flash wear); an empty CCID line in /apn_config.txt no longer matches every SIM.
+   - Station-ID change on an idle unit shows ACQUIRING GPS and now really sends the GPS report (was `eHttpStop`).
+   - SD card install holds the file lock across its restart (as the OTA install).
+   - A key pressed while the unit shuts down for sleep (modem power-down ~10 s) cancels the sleep and resets the modem state so the next slot starts it (user saw INITIALIZING, then the unit slept).
+
+32. **Sleep and wake traced across tasks** (2026-12-14, user: "why didn't you catch this bug?": the first review went file by file and missed tasks acting at the same time). Fixed, not yet run on a unit:
+   - Sleep sequence (`start_deep_sleep`, global_functions.ino): checks the modem/file locks and a real key press (`key_press_ms`, set only by the keypad task for a real key; Nuvoton: also a key byte waiting on Serial1) when it starts and again after the modem shuts down. Every cancel goes through `sleep_cancel` (status back to IDLE; screen redrawn by the keypad task via `lcd_reassert`, as the sequence may have blanked it).
+   - `graceful_modem_shutdown` returns false and leaves the modem on when another task holds the modem lock (it used to skip AT+CPOWD and cut the power anyway, in the middle of that task's send); the sleep is then called off. The lock is held through the power cut.
+   - Unit awake across slots (keypad or WiFi): a slot that ended store-only, or with the modem shut down for a sleep that was called off, kept that state, and every later slot only stored its record. The GPRS task now gives each slot's send (`eHttpBegin`) one fresh modem try, and a key SEND STATUS / GPS request too (gprs_core.ino). Pin 26 is a power enable, so starting an already powered modem is safe.
+   - OTA trial on a unit stopped by SMS (VARSHA STOP, was the open item 10): it sends no records, so the trial never ended (neither kept nor given back) and the unit checked the office every slot. Now an answer from the office confirms the new image; no answer in 8 checks in a row and it goes back (ota_esp.ino `muted_trial_misses`).
+   - Nuvoton screen blank at timeout with the light on: the board has no backlight command in this driver (`noBacklight()` sends 0x08 = display off). Hardware/Nuvoton behaviour, not changed.
+   - Dead code removed (about 450 lines): `wired`, unused timers/ISRs, analyzeFileHealth, checkRainfallIntegrity, removeFilesFromSPIFFS, delete_multiple_files, markFileAsDelivered, drainUntilQuiet, parseHttpDate, send_at_cmd, skip_*_task, last_ftp_unsent_sampleNo, the OTA battery wait branch.

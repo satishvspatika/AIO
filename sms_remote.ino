@@ -193,7 +193,9 @@ static bool sms_get_answered_lately(sms_cmd_t cmd, const char *from10) {
 // ---------------------------------------------------------------- the SIM's messages
 // +CMGL: <i>,"REC UNREAD","<from>","","<yy/MM/dd,hh:mm:ss+zz>"\r\n<body>\r\n ... \r\nOK
 // Only whole messages: one cut off by the end of the copy is not taken.
-static int sms_split_inbox(const char *list) {
+// v7.04: complete = false for a list cut by the buffer: a message must then be followed by the next
+// one's header (its end may be missing, and an "OK" line inside it is not the list's end)
+static int sms_split_inbox(const char *list, bool complete) {
   int n = 0;
   const char *p = strstr(list, "+CMGL: ");
   while (p && n < SMS_INBOX_MAX) {
@@ -218,6 +220,7 @@ static int sms_split_inbox(const char *list) {
     }
     const char *body = line_end + 2;
     const char *next = strstr(body, "+CMGL: ");
+    if (!complete && !next) break;   // the last message of a cut list: stays on the SIM
     const char *ok = strstr(body, "\r\nOK");
     const char *stop = next;
     if (ok && (!stop || ok < stop)) stop = ok;
@@ -455,12 +458,35 @@ static void sms_run(sms_in_t *m) {
   sms_reply(m->from, out);
 }
 
+// v7.04: the rest of an SMS list that did not fit the buffer (or was cut short) is read off the UART
+// and dropped until the modem has been quiet for 300 ms (8 s at most)
+static void sms_drain_list() {
+  const uint32_t t0 = millis();
+  uint32_t last_rx = millis();
+  size_t dropped = 0;
+  while (millis() - t0 < 8000 && millis() - last_rx < 300) {
+    while (SerialSIT.available()) {
+      SerialSIT.read();
+      dropped++;
+      last_rx = millis();
+    }
+    esp_task_wdt_reset();
+    vTaskDelay(10 / portTICK_PERIOD_MS);
+  }
+  if (dropped) debugf("[SMS] %u bytes of the list dropped (read next slot)\n", (unsigned)dropped);
+}
+
 // ---------------------------------------------------------------- each slot
 // Reads the SIM once and runs the commands found. Called by the GPRS task after the slot's send.
 void send_sms() {
   set_sys_status("CHECKING SMS");
   if (xSemaphoreTake(modemMutex, pdMS_TO_TICKS(10000)) != pdTRUE) {
     debugln("[SMS] Modem busy: SIM not read this slot.");
+    // v7.04: the callers set eSMSStart before this call; left set, the GPRS task took it for a keypad
+    // request and sent a status SMS nobody asked for
+    portENTER_CRITICAL(&syncMux);
+    if (sync_mode == eSMSStart) sync_mode = eSMSStop;
+    portEXIT_CRITICAL(&syncMux);
     return;
   }
   SerialSIT.print("AT+CMGF=1\r");
@@ -471,10 +497,19 @@ void send_sms() {
   modem_response_buf[0] = '\0';   // the no-flush wait appends to what is there
   SerialSIT.print("AT+CMGL=\"ALL\"\r");
   const bool listed = waitForResponseNoFlush("\r\nOK\r\n", 6000);
+  // v7.04: a list longer than the buffer (about 10 messages: operator offers fill field SIMs) never
+  // showed its closing OK, so nothing was read or deleted: the SIM stayed full and no command ever
+  // ran again. The whole messages at the start of the list are handled (a message cut off by the end
+  // of the buffer is not taken), up to SMS_INBOX_MAX a slot, until the SIM is empty.
+  // Also a list that started and did not finish for another reason (6 s not enough, a message line
+  // that reads "ERROR"): the same safe reading (only messages followed by the next one's header).
+  const bool cut = !listed && strstr(modem_response_buf, "+CMGL: ") != NULL;
+  if (!listed) sms_drain_list(); // the rest of the list must not be read as the deletes' answer
   int n = 0;
-  if (listed) {
+  if (listed || cut) {
     snprintf(s_sms_list, sizeof(s_sms_list), "%s", modem_response_buf);
-    n = sms_split_inbox(s_sms_list);
+    n = sms_split_inbox(s_sms_list, listed);
+    if (cut) debugf("[SMS] SIM list not read to its end: %d whole message(s) at its start handled now\n", n);
   } else {
     debugf("[SMS] SIM not read: %.60s\n", modem_response_buf);
   }
@@ -490,7 +525,7 @@ void send_sms() {
     sms_run(&s_inbox[i]);
   }
   portENTER_CRITICAL(&syncMux);
-  sync_mode = eSMSStop;
+  if (sync_mode != eHttpBegin) sync_mode = eSMSStop; // v7.04: never over a slot send asked for meanwhile
   portEXIT_CRITICAL(&syncMux);
   xSemaphoreGive(modemMutex);
 }

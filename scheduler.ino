@@ -237,46 +237,6 @@ void scheduler(void *pvParameters) {
                            (diag_last_reset_reason == 12) ||
                            (diag_last_reset_reason == 14);
 
-      // OPTIMIZATION: Immediate Sleep on Fresh Boot with UI Option
-      // We ONLY do this check on the very first pass of the scheduler.
-      // Bypass for Wired systems or software resets
-      if (!fresh_boot_check_done && is_fresh_boot && wired == 0) {
-        fresh_boot_check_done =
-            true; // Mark as checked so we don't get stuck here
-
-        debugln("Fresh boot (Battery). Waiting 10s for UI Request (EXT0)...");
-
-        // 10s Wait Loop for EXT0 or LCD Interaction
-        bool ui_requested = false;
-        for (int i = 0; i < 100; i++) {
-          // Check for button press (LOW) OR Task Active OR wakeup_reason became
-          // ext0 (from ISR)
-          if (is_physical_button_pressed() || lcdkeypad_start == 1 ||
-              wakeup_reason_is == ext0) {
-            ui_requested = true;
-            wakeup_reason_is =
-                ext0; // Force update to trigger UI logic elsewhere
-            break;
-          }
-          vTaskDelay(100 / portTICK_PERIOD_MS);
-        }
-
-        if (ui_requested) {
-          debugln("UI Requested! Aborting sleep. Activating LCD Task.");
-          lcdkeypad_start = 1;        // Prevent 'loop()' from sleeping
-          data_writing_initiated = 0; // Skip logging this invalid sample
-
-          // We must ensure 'scheduler' doesn't try to wait for GPRS below.
-          // We jump to TRIGGER_HTTP to exit "gracefully" from this iteration.
-          __atomic_store_n(&schedulerBusy, false, __ATOMIC_RELEASE); // Phase 12 Fix: Prevent sleep gate leak on fragile goto
-          goto TRIGGER_HTTP;
-        } else {
-          debugln("No UI request. Going straight to sleep.");
-          digitalWrite(26, LOW);
-          start_deep_sleep(); // Exits effectively (esp_deep_sleep_start)
-        }
-      }
-
       // CRITICAL CHANGE: Read Sensors & Reset Counters BEFORE waiting for GPRS
       // This ensures 8:45 data represents exactly 8:30-8:45.
       // Any pulses occurring during the GPRS wait (8:45-8:47) will actumulate
@@ -449,7 +409,24 @@ void scheduler(void *pvParameters) {
       // v7.03: gprs_bat_slot_decide (global_functions.ino): only a believed reading (no divider = not
       // believed) puts the unit in Survival Mode, and a unit that never showed a real reading tries a
       // normal slot every 2 h.
-      if (gprs_bat_slot_decide()) {
+      // v7.04 (user): no battery check for OTA: a slot the OTA needs (download, install, trial, or a
+      // check due) is never a Survival Mode slot. The slot number as computed below from the clock.
+      { // v7.04: own scope (the goto to TRIGGER_HTTP above may not cross an initialised variable)
+      bool survival_slot = gprs_bat_slot_decide();
+      if (survival_slot) {
+        int sv_h, sv_m;
+        portENTER_CRITICAL(&rtcTimeMux);
+        sv_h = current_hour;
+        sv_m = current_min;
+        portEXIT_CRITICAL(&rtcTimeMux);
+        const int sv_slot = (sv_h * SAMPLES_PER_HOUR + ((sv_m / 15) * 15) / MINUTES_PER_SAMPLE +
+                             (MIDNIGHT_SAMPLE_NO + 1)) % (MAX_SAMPLE_NO + 1);
+        if (ota_wants_slot(sv_slot)) {
+          debugln("[PWR] GPRS battery low, but this slot is for the OTA: modem on (no battery check for OTA).");
+          survival_slot = false;
+        }
+      }
+      if (survival_slot) {
         __atomic_store_n(&low_bat_mode_active, true, __ATOMIC_RELEASE);
         if (low_bat_skip_count < 9999) low_bat_skip_count++;
         debugln("[PWR] Survival Mode (3.4V): Storing locally, modem off.");
@@ -459,6 +436,7 @@ void scheduler(void *pvParameters) {
         __atomic_store_n(&low_bat_mode_active, false, __ATOMIC_RELEASE);
         low_bat_skip_count = 0;
       }
+      } // v7.04: end of the Survival Mode scope
 
       // DATA SNAPSHOT PREPARED BELOW AFTER GPRS WAIT
 
@@ -759,13 +737,7 @@ void scheduler(void *pvParameters) {
       }
       debugln("----------------------------");
 
-      { // Save state
-        if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
-          // v6.09: Skip expensive SPIFFS write, cache in RTC memory to prevent flash wear
-          rtc_prev_wind_speed_avg = cur_avg_wind_speed;
-          xSemaphoreGive(fsMutex);
-        }
-      }
+      rtc_prev_wind_speed_avg = cur_avg_wind_speed; // v6.09: RTC memory (v7.04: no file lock needed)
 #endif
       // --- SENSOR SNAPSHOT END ---
 
@@ -917,7 +889,6 @@ void scheduler(void *pvParameters) {
           reconstruct_attempted = false; // v6.09: Reset mask reconstruction one-shot on rollover
           last_unsent_sampleNo =
               -1; // v5.73 Fix: Reset cross-day dedup guard on rollover
-          last_ftp_unsent_sampleNo = -1; // [REG-01] FTP Guard Reset
           rtc_daily_sync_count = 0;      // [v5.77 Signal] Reset daily sync retry budget
 
           new_current_cumRF = 0;
@@ -1019,6 +990,16 @@ void scheduler(void *pvParameters) {
           debugf("[SCHED] Error: Failed to open %s for reading. "
                  "MutexStatus=TAKEN\n",
                  cur_file);
+          // v7.04: the slot is taken again (continue); the rain and wind just taken go back so the
+          // retry records them (they were lost: the retry starts a new count from here)
+#if (SYSTEM == 0) || (SYSTEM == 2) || (SYSTEM == 3)
+          last_sched_rf_pulses_32 -= captured_rf;
+#endif
+#if (SYSTEM == 1) || (SYSTEM == 2) || (SYSTEM == 3)
+          portENTER_CRITICAL(&windMux);
+          last_sched_wind_pulses_32 -= captured_wind;
+          portEXIT_CRITICAL(&windMux);
+#endif
           vTaskDelay(5000 /
                      portTICK_PERIOD_MS); // v5.66: Wait longer if contention
           portENTER_CRITICAL(&syncMux);
@@ -1372,6 +1353,7 @@ void scheduler(void *pvParameters) {
                 10 /
                 portTICK_PERIOD_MS); // v5.70: Yield during FS walk (H-01 fix)
             String fName = f.name();
+            if (!fName.startsWith("/")) fName = "/" + fName; // v7.04: name() has no '/' in core 3.x
             // Identify daily log files: e.g. TWS1931_20260324.txt
             if (fName.indexOf("_20") != -1 && fName.endsWith(".txt")) {
               // v5.70 FIX H-05: Absolute protection for current active log
@@ -1414,14 +1396,6 @@ void scheduler(void *pvParameters) {
         }
 
         if ((sampleNo - last_sampleNo > 1) || skip_primary_http) {
-#if FILLGAP == 1
-          // v6.56: every system's gap records go to /unsent.txt (TWS trimmed the old
-          // /ftpunsent.txt here, so its real backlog was never trimmed on this path)
-          snprintf(unsent_file, sizeof(unsent_file), "/unsent.txt");
-          if (SPIFFS.exists(unsent_file)) {
-            pruneFile(unsent_file, (BACKLOG_MAX_RECORDS * record_length), false);
-          }
-#endif
           debugln("Gap filling for loop started... ");
           for (int q = last_sampleNo + 1; q <= sampleNo; q++) {
             esp_task_wdt_reset(); // v5.73: Pet WDT on every gap iteration (C-03
@@ -1661,7 +1635,7 @@ void scheduler(void *pvParameters) {
               }
 
               // Calculate fill_sig as negative for consistent formatting
-              fill_sig = SIGNAL_STRENGTH_GAP_FILLED;  // -113, matches analyzeFileHealth() constant
+              fill_sig = SIGNAL_STRENGTH_GAP_FILLED;  // -113
 
 #if SYSTEM == 0
               snprintf(append_text, sizeof(append_text),
@@ -1741,41 +1715,31 @@ void scheduler(void *pvParameters) {
 
             debugln(q);
 
-            // v5.70 (N-10): Pulsed Write (Take -> Open -> Write -> Close ->
-            // Give)
-            if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(5000)) == pdTRUE) {
-#if (SYSTEM == 0 || SYSTEM == 1 || SYSTEM == 2 || SYSTEM == 3)
+            // v5.70 (N-10): Pulsed Write (Take -> Open -> Write -> Close -> Give)
+            // v7.04: 15 s for the lock (was 5 s), and a failed write is logged
+            if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(15000)) == pdTRUE) {
               File file2_p = SPIFFS.open(cur_file, FILE_APPEND);
-              if (file2_p) {
-                file2_p.print(append_text);
-                file2_p.close();
+              if (!file2_p || file2_p.print(append_text) != strlen(append_text)) {
+                debugf("[SCHED] [ERR] Day file write failed for slot %d\n", q);
               }
-#endif
+              if (file2_p) file2_p.close();
 
 #if FILLGAP == 1
+              // v7.04: marked queued only when the whole record was written (backlog_append_locked)
 #if SYSTEM == 0
               if ((q < sampleNo || skip_primary_http) && q != last_unsent_sampleNo) {
-                File uns_p = SPIFFS.open("/unsent.txt", FILE_APPEND);
-                if (uns_p) {
-                  uns_p.print(append_text);
-                  uns_p.close();
-                }
-                last_unsent_sampleNo = q; // Mark as written
+                if (backlog_append_locked(append_text)) last_unsent_sampleNo = q; // Mark as written
               }
 #endif
 #if (SYSTEM == 1 || SYSTEM == 2 || SYSTEM == 3)
-              if (q < sampleNo &&
-                  q != last_ftp_unsent_sampleNo && q != last_unsent_sampleNo) { // [FTP-03] Persistent Dedup
-                File funs_p = SPIFFS.open("/unsent.txt", FILE_APPEND);
-                if (funs_p) {
-                  funs_p.print(append_text);
-                  funs_p.close();
-                }
-                last_unsent_sampleNo = q;
+              if (q < sampleNo && q != last_unsent_sampleNo) {
+                if (backlog_append_locked(append_text)) last_unsent_sampleNo = q;
               }
 #endif
 #endif
               xSemaphoreGive(fsMutex);
+            } else {
+              debugf("[SCHED] [ERR] fsMutex busy 15 s: slot %d not written\n", q);
             }
 
             if (sd_card_ok) {
@@ -1839,13 +1803,16 @@ void scheduler(void *pvParameters) {
           //                                            '\0';
 
           // v5.70 (N-10): Pulsed Write for NO GAPS path
-          if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(5000)) == pdTRUE) {
+          // v7.04: 15 s for the lock (was 5 s: a busy lock lost the slot's record), failures logged
+          if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(15000)) == pdTRUE) {
             File file2_p = SPIFFS.open(cur_file, FILE_APPEND);
-            if (file2_p) {
-              file2_p.print(append_text);
-              file2_p.close();
+            if (!file2_p || file2_p.print(append_text) != strlen(append_text)) {
+              debugln("[SCHED] [ERR] Day file write failed for this slot");
             }
+            if (file2_p) file2_p.close();
             xSemaphoreGive(fsMutex);
+          } else {
+            debugln("[SCHED] [ERR] fsMutex busy 15 s: this slot's record not written");
           }
 
           if (sd_card_ok) {
@@ -1879,25 +1846,15 @@ void scheduler(void *pvParameters) {
           debugln("Primary skipped mid-day. Queuing CURRENT record to "
                   "unsent.txt...");
           if (last_unsent_sampleNo != sampleNo) { // v5.72: Dedup guard
-            pruneFile(unsent_file, (BACKLOG_MAX_RECORDS * record_length), fs_locked);
+            // v7.04: one writer (trims, appends, checks the whole record went in); marked queued only then
             if (!fs_locked &&
                 xSemaphoreTake(fsMutex, pdMS_TO_TICKS(5000)) == pdTRUE) {
-              File mid_unsent = SPIFFS.open(unsent_file, FILE_APPEND);
-              if (mid_unsent) {
-                mid_unsent.print(append_text);
-                mid_unsent.close();
-                if (diag_backlog_total < 999999) diag_backlog_total++; // [H-03]
-              }
+              if (backlog_append_locked(append_text)) last_unsent_sampleNo = sampleNo;
               xSemaphoreGive(fsMutex);
-              last_unsent_sampleNo = sampleNo;
             } else if (fs_locked) {
-              File mid_unsent = SPIFFS.open(unsent_file, FILE_APPEND);
-              if (mid_unsent) {
-                mid_unsent.print(append_text);
-                mid_unsent.close();
-                if (diag_backlog_total < 999999) diag_backlog_total++; // [H-03]
-              }
-              last_unsent_sampleNo = sampleNo;
+              if (backlog_append_locked(append_text)) last_unsent_sampleNo = sampleNo;
+            } else {
+              debugln("[SCHED] [ERR] fsMutex busy 5 s: record not queued (kept in the day file)");
             }
           } else {
             debugln("[SCHED] Record already in unsent.txt. Skipping duplicate "
@@ -1907,25 +1864,15 @@ void scheduler(void *pvParameters) {
 #if (SYSTEM == 1 || SYSTEM == 2 || SYSTEM == 3)
           debugln("Primary skipped mid-day. Queuing CURRENT record to backlog...");
           if (last_unsent_sampleNo != sampleNo) {
-            pruneFile("/unsent.txt", (BACKLOG_MAX_RECORDS * record_length), fs_locked);
+            // v7.04: as above
             if (!fs_locked &&
                 xSemaphoreTake(fsMutex, pdMS_TO_TICKS(5000)) == pdTRUE) {
-              File mid_unsent = SPIFFS.open("/unsent.txt", FILE_APPEND);
-              if (mid_unsent) {
-                mid_unsent.print(append_text);
-                mid_unsent.close();
-                if (diag_backlog_total < 999999) diag_backlog_total++;
-              }
+              if (backlog_append_locked(append_text)) last_unsent_sampleNo = sampleNo;
               xSemaphoreGive(fsMutex);
-              last_unsent_sampleNo = sampleNo;
             } else if (fs_locked) {
-              File mid_unsent = SPIFFS.open("/unsent.txt", FILE_APPEND);
-              if (mid_unsent) {
-                mid_unsent.print(append_text);
-                mid_unsent.close();
-                if (diag_backlog_total < 999999) diag_backlog_total++;
-              }
-              last_unsent_sampleNo = sampleNo;
+              if (backlog_append_locked(append_text)) last_unsent_sampleNo = sampleNo;
+            } else {
+              debugln("[SCHED] [ERR] fsMutex busy 5 s: record not queued (kept in the day file)");
             }
           }
 #endif
@@ -2119,28 +2066,11 @@ void scheduler(void *pvParameters) {
                       "to backlog.");
               // Phase 12-B: Mutex is already held by HANDLE_NO_FILE (Line
               // 1761). Do NOT take it again (avoids R-NEW-1 Deadlock).
-#if SYSTEM == 0
+              // v7.04: all systems; marked queued only when the whole record was written. Without the
+              // lock (its 15 s take above timed out) nothing is written here (it was written unlocked
+              // before). When the live send runs this slot, a failed send queues it (same dedup mark).
               snprintf(unsent_file, sizeof(unsent_file), "/unsent.txt");
-              File unsent = SPIFFS.open(unsent_file, FILE_APPEND);
-              if (unsent) {
-                unsent.print(append_text);
-                unsent.close();
-                if (diag_backlog_total < 999999) diag_backlog_total++; // [H-03]
-              }
-#endif
-#if (SYSTEM == 1 || SYSTEM == 2 || SYSTEM == 3)
-              snprintf(unsent_file, sizeof(unsent_file), "/unsent.txt");
-              File unsent = SPIFFS.open(unsent_file, FILE_APPEND);
-              if (unsent) {
-                if (last_unsent_sampleNo != sampleNo) {
-                    unsent.print(append_text);
-                    if (diag_backlog_total < 999999) diag_backlog_total++;
-                    last_unsent_sampleNo = sampleNo;
-                }
-                unsent.close();
-              }
-#endif
-              last_unsent_sampleNo = sampleNo;
+              if (fs_locked && backlog_append_locked(append_text)) last_unsent_sampleNo = sampleNo;
             } else {
               debugln("[SCHED] Rollover record already in backlog. Skipping "
                       "duplicate.");
@@ -2349,28 +2279,14 @@ void scheduler(void *pvParameters) {
             if (should_queue_ftp) {
               if (last_unsent_sampleNo != sampleNo) { // v5.72: Dedup guard
                 debugln("[SCHED] Queuing record to FTP backlog.");
-#if SYSTEM == 0
-                pruneFile(unsent_file, (BACKLOG_MAX_RECORDS * record_length), true);
-                File uf = SPIFFS.open(unsent_file, FILE_APPEND);
-                if (uf) {
-                  uf.print(append_text);
-                  uf.close();
+                // v7.04: all systems; fsMutex is held here (fs_locked). Marked queued only when the whole
+                // record was written; without the lock nothing is written (logged; the record stays in
+                // the day file).
+                if (fs_locked && backlog_append_locked(append_text)) {
+                  last_unsent_sampleNo = sampleNo;
+                } else {
+                  debugln("[SCHED] [ERR] Record not queued here (no fsMutex or write failed).");
                 }
-#endif
-#if (SYSTEM == 1 || SYSTEM == 2 || SYSTEM == 3)
-                if (SPIFFS.exists("/unsent.txt")) {
-                  pruneFile("/unsent.txt", (BACKLOG_MAX_RECORDS * record_length), true);
-                }
-                File fuf = SPIFFS.open("/unsent.txt", FILE_APPEND);
-                if (fuf) {
-                  if (last_unsent_sampleNo != sampleNo) {
-                      fuf.print(append_text);
-                      last_unsent_sampleNo = sampleNo;
-                  }
-                  fuf.close();
-                }
-#endif
-                last_unsent_sampleNo = sampleNo;
               } else {
                 debugln("[SCHED] Fresh boot rollover already in backlog. "
                         "Skipping duplicate.");
@@ -2855,29 +2771,13 @@ void scheduler(void *pvParameters) {
                   }
 
 #if FILLGAP == 1
-#if SYSTEM == 0
-                  if (q != last_unsent_sampleNo) { // v5.76.5: Rollover Dedup
-                                                   // Guard (C-01)
-                    File uns_p = SPIFFS.open("/unsent.txt", FILE_APPEND);
-                    if (uns_p) {
-                      uns_p.print(append_text);
-                      uns_p.close();
-                      if (diag_backlog_total < 999999) diag_backlog_total++; // [H-03]
-                    }
-                    last_unsent_sampleNo = q;
+                  // v7.04: a previous day's slot. It was checked against last_unsent_sampleNo, which is
+                  // TODAY's slot number: a previous-day slot with the same number was never queued, and
+                  // marking it (ending at 95) could queue today's record a second time. Each of these is
+                  // written once (the day file is filled up to 95 here), so no mark is needed.
+                  if (!backlog_append_locked(append_text)) {
+                    debugf("[SCHED] [ERR] Previous-day slot %d not queued\n", q);
                   }
-#endif
-#if (SYSTEM == 1 || SYSTEM == 2 || SYSTEM == 3)
-                  if (q != last_ftp_unsent_sampleNo && q != last_unsent_sampleNo) { // [FTP-03] Persistent Dedup
-                    File funs_p = SPIFFS.open("/unsent.txt", FILE_APPEND);
-                    if (funs_p) {
-                      funs_p.print(append_text);
-                      funs_p.close();
-                      if (diag_backlog_total < 999999) diag_backlog_total++; // [H-03]
-                    }
-                    last_unsent_sampleNo = q;
-                  }
-#endif
 #endif
                   xSemaphoreGive(fsMutex);
                 }

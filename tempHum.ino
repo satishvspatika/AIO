@@ -97,12 +97,10 @@ void tempHum(void *pvParameters) {
           static int b_idx = 0;
           static bool b_init = false;
 
-        float bmeTemp = NAN, bmeHum = NAN;
-        if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
-          bmeTemp = bme.readTemperature();
-          bmeHum = bme.readHumidity();
-          xSemaphoreGive(i2cMutex);
-        }
+        // v7.04: i2cMutex is held already (taken above; it is not recursive). The second take here
+        // always timed out after 500 ms, so the BME was never read and temperature/humidity were NA.
+        float bmeTemp = bme.readTemperature();
+        float bmeHum = bme.readHumidity();
 
         if (!isnan(bmeTemp) && bmeTemp > -40.0 && bmeTemp < 85.0 &&
             !isnan(bmeHum) && bmeHum >= 0.0 && bmeHum <= 100.0) {

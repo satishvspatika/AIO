@@ -161,7 +161,6 @@ bool isFieldVisible(int fld_id) {
 }
 
 // Define timer variables
-hw_timer_t *calib_timer = NULL;
 hw_timer_t *lcd_timer = NULL;
 
 uint64_t get_lcd_timeout_val() {
@@ -169,15 +168,7 @@ uint64_t get_lcd_timeout_val() {
   return current_gprs_active ? 180000000ULL : 60000000ULL;
 }
 
-DRAM_ATTR volatile bool timerFlag = false;
 unsigned long calib_start_time = 0;
-
-// CALIB Timer ISR callback function
-void IRAM_ATTR onTimer() {
-  portENTER_CRITICAL_ISR(&timerMux1);
-  timerFlag = true; // Set the flag when the timer interrupts
-  portEXIT_CRITICAL_ISR(&timerMux1);
-}
 
 DRAM_ATTR volatile bool lcd_power_cut_pending = false;
 // v6.56b: TURN OFF LCD shows "GOING TO SLEEP" until the unit sleeps; if it is still awake after
@@ -381,7 +372,7 @@ void refresh_sensor_data() {
   if (!diag_rtc_battery_ok) active_issues[issue_count++] = "RTC FAULT";
   // v7.03: below 2.5 V no divider on the pin (not a real LFP reading); GPRS: believed readings only
   if (bat_3v3_val >= GPRS_BAT_MIN_REAL_V && bat_3v3_val < 3.0) active_issues[issue_count++] = "MCU BATTERY LOW";
-  if (gprs_bat_below(3.6f)) active_issues[issue_count++] = "GPRS BATTERY LOW";
+  if (gprs_bat_low_known(3.6f)) active_issues[issue_count++] = "GPRS BATTERY LOW";
   
   if (solar_val < 2.0) {
     active_issues[issue_count++] = "SOL DISCONNECT";
@@ -560,9 +551,7 @@ void lcdkeypad(void *pvParameters) {
   input_buf[16] = 0; 
   show_now = 1;
 
-  if (wired == 0) {
-    digitalWrite(32, LOW); 
-  } else {
+  { // v7.04: "wired" (always 1) removed
     if (wakeup_reason_is != timer) {
       digitalWrite(32, HIGH); 
       portENTER_CRITICAL(&syncMux);
@@ -624,6 +613,20 @@ void lcdkeypad(void *pvParameters) {
     if (sd_ota_lcd_active) {
       vTaskDelay(100 / portTICK_PERIOD_MS);
       continue;
+    }
+    // v7.04: a sleep called off after it began may have cleared the screen and turned its light off
+    if (lcd_reassert) {
+      lcd_reassert = false;
+      if (lcdkeypad_start == 1 && xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(I2C_MUTEX_WAIT_TIME)) == pdTRUE) {
+#if USE_NUVOTON_UI == 0
+        digitalWrite(32, HIGH);
+#endif
+        lcd.backlight();
+        lcd.clear();
+        xSemaphoreGive(i2cMutex);
+        present_topRow[0] = 0; present_bottomRow[0] = 0;   // redraw the whole page
+        show_now = 1;
+      }
     }
 
     // Dynamic LCD Timeout Extension when GPRS status changes
@@ -696,6 +699,7 @@ void lcdkeypad(void *pvParameters) {
       bool verified_press = (wakeupKey != '\0');
       
       if (verified_press) {
+         key_press_ms = millis() | 1;   // v7.04: a real key, for the sleep sequence
          wakeup_reason_is = ext0;
          savedWakeupKey = wakeupKey;
          lcd_sleep_msg_until = 0;   // v6.56b: woken again, no pending blank
@@ -727,6 +731,7 @@ void lcdkeypad(void *pvParameters) {
       }
 
       if (verified_press) {
+         key_press_ms = millis() | 1;   // v7.04: a real key, for the sleep sequence
          wakeup_reason_is = ext0;
          savedWakeupKey = wakeupKey;
          lcd_sleep_msg_until = 0;   // v6.56b: woken again, no pending blank
@@ -735,7 +740,7 @@ void lcdkeypad(void *pvParameters) {
 #endif
     }
 
-    bool should_activate = (wakeup_reason_is == ext0) || (wired == 1 && wakeup_reason_is == 0 && lcd_timer == NULL);
+    bool should_activate = (wakeup_reason_is == ext0) || (wakeup_reason_is == 0 && lcd_timer == NULL);
 
     if (last_lcd_state == 1 && lcdkeypad_start == 0) {
       // Intentionally empty. No longer breaking the I2C peripheral connection.
@@ -945,6 +950,7 @@ void lcdkeypad(void *pvParameters) {
         initial_boot_complete = true;
         extern unsigned long last_key_time;
         last_key_time = millis();
+        key_press_ms = millis() | 1;   // v7.04: a real key, for the sleep sequence
         if (lcd_timer) {
           timerWrite(lcd_timer, 0);
           timerAlarm(lcd_timer, get_lcd_timeout_val(), false, 0);
@@ -1109,9 +1115,7 @@ void lcdkeypad(void *pvParameters) {
                  // v5.70: Protect backlog wipe with fsMutex
                  if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(5000)) == pdTRUE) {
                     debugln("[LCD] User confirmed CLEAR BACKLOG.");
-                    SPIFFS.remove("/unsent.txt");
-                    SPIFFS.remove("/ftpunsent.txt");
-                    SPIFFS.remove("/unsent_pointer.txt");
+                    backlog_wipe_locked(); // v7.04 (removes the backlog, its pointer files and ftpunsent.txt)
                     xSemaphoreGive(fsMutex);
                  }
                  diag_http_present_fails = 0;
@@ -1202,24 +1206,8 @@ void lcdkeypad(void *pvParameters) {
                  if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(10000)) == pdTRUE) {
                     debugln("[LCD] Resolution changed. Factory wiping SPIFFS...");
                     day_cum_wipe(); // v7.02: the day's records are wiped on purpose: its total starts at 0
-                    SPIFFS.remove("/unsent.txt"); SPIFFS.remove("/ftpunsent.txt");
-                    File root = SPIFFS.open("/"); 
-                    File file = root.openNextFile();
-                    while(file) {
-                       String n = file.name();
-                       // v5.85 Surgical Fix: Account for leading slash in SPIFFS filenames (Issue: Protection Bypass)
-                       bool isCritical = (n == "station.txt" || n == "/station.txt" || 
-                                         n == "rf_fw.txt" || n == "/rf_fw.txt" || 
-                                         n == "station.doc" || n == "/station.doc" || 
-                                         n == "rf_res.txt" || n == "/rf_res.txt");
-                       
-                       if (!isCritical) {
-                         debug("Removing: "); debugln(n);
-                         SPIFFS.remove(n.startsWith("/") ? n : "/" + n);
-                       }
-                       file.close(); file = root.openNextFile();
-                    }
-                    root.close();
+                    backlog_wipe_locked(); // v7.04
+                    spiffs_wipe_locked(spiffs_keep_identity); // v7.04: collect, then delete (all of it)
                     xSemaphoreGive(fsMutex);
                  }
                  
@@ -1264,17 +1252,8 @@ void lcdkeypad(void *pvParameters) {
                     } else {
                        // Standard File Wipe
                        day_cum_wipe(); // v7.02: DELETE DATA: the day's total starts at 0
-                       SPIFFS.remove("/unsent.txt"); SPIFFS.remove("/ftpunsent.txt");
-                       File root = SPIFFS.open("/"); 
-                       File file = root.openNextFile();
-                       while(file) {
-                          String n = file.name();
-                          if (!(n == "station.txt" || n == "rf_fw.txt" || n == "station.doc" || n == "rf_res.txt")) {
-                            SPIFFS.remove(n.startsWith("/") ? n : "/" + n);
-                          }
-                          file.close(); file = root.openNextFile();
-                       }
-                       root.close();
+                       backlog_wipe_locked(); // v7.04
+                       spiffs_wipe_locked(spiffs_keep_identity); // v7.04: collect, then delete (all of it)
                        debugln("[LCD] LOG WIPE COMPLETE. System reboot required.");
                     }
                     xSemaphoreGive(fsMutex);
@@ -1484,20 +1463,12 @@ void lcdkeypad(void *pvParameters) {
                         // v5.70 pattern: Protect with fsMutex
                         if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(10000)) == pdTRUE) {
                             day_cum_wipe(); // v7.02: records wiped with the ID change: the day's total starts at 0
-                            SPIFFS.remove("/unsent.txt"); 
-                            SPIFFS.remove("/ftpunsent.txt");
-                            SPIFFS.remove("/unsent_pointer.txt");
-                            // Also remove the old station-named log files to be 100% clean
-                            File root = SPIFFS.open("/"); 
-                            File file = root.openNextFile();
-                            while(file) {
-                                String n = file.name();
-                                if (n.endsWith(".txt") && !(n == "station.txt" || n == "rf_fw.txt" || n == "rf_res.txt")) {
-                                    SPIFFS.remove(n.startsWith("/") ? n : "/" + n);
-                                }
-                                file.close(); file = root.openNextFile();
-                            }
-                            root.close();
+                            backlog_wipe_locked(); // v7.04
+                            // The old station's .txt files (v7.04: collect, then delete: all of them)
+                            spiffs_wipe_locked([](const char *p) {
+                              const size_t L = strlen(p);
+                              return spiffs_keep_identity(p) || L < 4 || strcmp(p + L - 4, ".txt") != 0;
+                            });
 
                             // v5.70: Save new identity while still holding the mutex for atomicity
                             File f1 = SPIFFS.open("/station.txt", FILE_WRITE);
@@ -1518,7 +1489,7 @@ void lcdkeypad(void *pvParameters) {
                    portENTER_CRITICAL(&syncMux);
                    if (sync_mode == eSyncModeInitial || sync_mode == eSMSStop || 
                        sync_mode == eHttpStop || sync_mode == eExceptionHandled) {
-                      sync_mode = eHttpStop;
+                      sync_mode = eGPSStart; // v7.04: was eHttpStop: "ACQUIRING GPS.." shown, nothing sent
                       portEXIT_CRITICAL(&syncMux);
                       strcpy(ui_data[FLD_SEND_GPS].bottomRow, "ACQUIRING GPS..");
                    } else {

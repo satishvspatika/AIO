@@ -1,4 +1,4 @@
-// v7.03 bench test: GPRS battery checks (global_functions.ino, gprs_bat_*), the real code cut out
+// v7.03 bench test (v7.04: tries on marked units too, no SMS/SD battery check): GPRS battery checks (global_functions.ino, gprs_bat_*), the real code cut out
 // of the sources. From bench/tests, with T any scratch folder:
 //   sed -n '/v7.03: GPRS battery checks/,/v6.56 H-4: one place/p' ../../global_functions.ino > $T/gb.inc
 //   grep '^#define GPRS_BAT_' ../../globals.h > $T/gb_def.inc
@@ -102,11 +102,20 @@ int main() {
   CHECK(gb_real_seen, "not real after 3 readings");
   restart();
   CHECK(gb_real_seen, "real lost over a restart");
-  // its battery really runs down: Survival at 3.3 and 3.0 V, every slot, no tries
-  for (int i = 0; i < 100; i++) CHECK(slot(3.3f), "real 3.3 V slot %d not in Survival (no tries)", i);
-  for (int i = 0; i < 100; i++) CHECK(slot(3.0f), "real 3.0 V slot %d not in Survival", i);
+  // its battery really runs down (v7.04): Survival, with a try at the first low slot and every 8th;
+  // a try that delivers does not lift Survival Mode on a marked unit
+  {
+    int tries = 0, survival = 0;
+    for (int i = 1; i <= 96; i++) {
+      const bool sv = slot(3.3f, true);
+      if (sv) survival++; else tries++;
+      const bool want_try = (i == 1 || i % GPRS_BAT_TRY_EVERY == 0);
+      CHECK(sv != want_try, "real 3.3 V low slot %d: %s", i, sv ? "no try" : "unexpected try");
+    }
+    CHECK(tries == 13 && survival == 83, "real 3.3 V day: %d tries %d Survival", tries, survival);
+  }
   li_bat_val = 3.0f;
-  CHECK(gprs_bat_below(GPRS_BAT_LOW_V), "real 3.0 V does not block SMS");
+  CHECK(gprs_bat_below(GPRS_BAT_LOW_V), "real 3.0 V not believed low");
   // below 2.5 V is not a Li-ion: not believed even here (a broken divider)
   CHECK(!slot(1.0f), "1.0 V on a real unit in Survival");
   // sun returns
@@ -129,18 +138,17 @@ int main() {
   li_bat_val = 3.8f;
   CHECK(!gprs_bat_below(3.7f), "3.8 V limits the backlog/OTA");
 
-  // 9. SEND STATUS / SEND GPS: never refused on a unit that has not shown real readings
+  // 9. v7.04: the "GPRS BATTERY LOW" warning (LCD / web, 3.6 V) only on a marked unit; SMS is never
+  //    refused (no battery check left in the code)
   fresh_unit();
-  for (float v : {0.2f, 2.8f, 3.1f, 3.25f, 3.3f, 3.39f}) {
+  for (float v : {0.2f, 2.8f, 3.1f, 3.3f, 3.5f}) {
     li_bat_val = v;
-    CHECK(!gprs_bat_low_for_sms(), "SMS refused at %.2f V on an unproven unit", v);
+    CHECK(!gprs_bat_low_known(3.6f), "warning at %.2f V on an unproven unit", v);
   }
-  //    on a unit with a divider: refused below 3.4 V (and 2.5 V+), sent above
   slot(3.9f); slot(3.9f); slot(3.9f);
-  li_bat_val = 3.3f;  CHECK(gprs_bat_low_for_sms(), "SMS sent at 3.3 V on a real unit");
-  li_bat_val = 2.8f;  CHECK(gprs_bat_low_for_sms(), "SMS sent at 2.8 V on a real unit");
-  li_bat_val = 1.0f;  CHECK(!gprs_bat_low_for_sms(), "SMS refused at 1.0 V (not a Li-ion)");
-  li_bat_val = 3.5f;  CHECK(!gprs_bat_low_for_sms(), "SMS refused at 3.5 V");
+  li_bat_val = 3.5f;  CHECK(gprs_bat_low_known(3.6f), "no warning at 3.5 V on a marked unit");
+  li_bat_val = 1.0f;  CHECK(!gprs_bat_low_known(3.6f), "warning at 1.0 V (not a Li-ion)");
+  li_bat_val = 3.7f;  CHECK(!gprs_bat_low_known(3.6f), "warning at 3.7 V");
 
   // 10. a try at 23:45 is judged at 00:00: the mark belongs to the try's day, not the next one
   fresh_unit();
@@ -183,12 +191,24 @@ int main() {
   CHECK(!gb_real_seen, "spread over the limit counted as steady");
   li_bat_spread = 0;
 
-  // 12. SD FW install (3.5 V): never refused on a unit not known to have a divider; refused on one that is
+  // 12. v7.04: a floating pin (nothing on it) reads steady 3.9 V for 45 min (marked "divider fitted"),
+  //     then drifts to 3.0 V for good. 7.03 kept it in Survival Mode every slot from then on (no data
+  //     ever again). Now: never more than 7 Survival slots in a row, over 10 days, restarts included.
   fresh_unit();
-  li_bat_val = 3.0f; CHECK(!gprs_bat_low_known(3.5f), "SD install refused at 3.0 V on an unproven unit");
+  li_bat_spread = 0.02f;
   slot(3.9f); slot(3.9f); slot(3.9f);
-  li_bat_val = 3.3f; CHECK(gprs_bat_low_known(3.5f), "SD install allowed at 3.3 V on a real unit");
-  li_bat_val = 3.6f; CHECK(!gprs_bat_low_known(3.5f), "SD install refused at 3.6 V on a real unit");
+  CHECK(gb_real_seen, "steady floating pin not marked (test setup)");
+  {
+    int run = 0, worst = 0, sent = 0;
+    for (int i = 0; i < 960; i++) {
+      if (i == 500) restart();
+      if (slot(3.0f, true)) { run++; if (run > worst) worst = run; }
+      else { run = 0; sent++; }
+    }
+    CHECK(worst <= GPRS_BAT_TRY_EVERY - 1, "floating pin: %d Survival slots in a row", worst);
+    CHECK(sent >= 960 / GPRS_BAT_TRY_EVERY, "floating pin: only %d sending slots in 10 days", sent);
+  }
+  li_bat_spread = 0;
 
   printf(fails ? "%d FAILED\n" : "all passed\n", fails);
   return fails ? 1 : 0;

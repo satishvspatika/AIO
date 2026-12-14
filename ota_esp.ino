@@ -37,7 +37,8 @@
 #define OTA_CONFIRM_SLOTS 8             // a new image that delivers nothing in 2 h goes back
 #define OTA_MAX_TRIAL_CRASHES 3         // crash restarts (panic, watchdog) of a new image before it goes back
 // v7.03 (user, 08/12/2026): no GPRS battery check for a download (some units have no divider, so the
-// reading can be meaningless). Survival Mode still keeps the modem off on a really low battery.
+// reading can be meaningless). v7.04 (user): nor does Survival Mode keep the modem off in a slot the
+// OTA needs (ota_wants_slot).
 #define OTA_RESP_MAX (OTA_PIECE_MAX + 1024) // headers + "@xxxxxxxx\n" + piece
 
 // ---------------------------------------------------------------- station type (compile time)
@@ -462,9 +463,9 @@ static void ota_wait_code(char *out, size_t n) {
   else snprintf(out, n, "0");
 }
 
-static bool ota_due(int slot) {
-  if (st.phase == 'D' || st.phase == 'I' || st.phase == 'T') return true;   // T: on trial (v6.56c)
-  if (OTA_CHECK_EVERY_SLOT || SPIFFS.exists("/ota_now.txt")) return true;   // bench unit: every slot
+// v7.04: the twice-a-day check slots (and the hourly retries while the health report is due)
+static bool ota_check_slot(int slot) {
+  if (OTA_CHECK_EVERY_SLOT) return true;
   char id[16];
   ota_station_id(id, sizeof(id));
   const int offset = atoi(id + 1) % 4;
@@ -472,6 +473,29 @@ static bool ota_due(int slot) {
   // v6.61: the day check did not get through: asked again hourly until the health report has gone,
   // rather than lose that day's report
   return health_report_due() && slot > OTA_DAY_SLOT + offset && (slot - OTA_DAY_SLOT - offset) % 4 == 0;
+}
+
+static bool ota_due(int slot) {
+  if (st.phase == 'D' || st.phase == 'I' || st.phase == 'T') return true;   // T: on trial (v6.56c)
+  if (SPIFFS.exists("/ota_now.txt")) return true;                           // bench unit: every slot
+  return ota_check_slot(slot);
+}
+
+// v7.04 (user): OTA has no battery check. True when this slot's OTA work needs the modem (a download,
+// install or trial under way, or a check due): the scheduler then does not make it a Survival Mode
+// slot, so a unit whose battery pin reads low (or has nothing on it) can still be updated. Called by
+// the scheduler task: reads the saved state with its own handle (st belongs to the GPRS task).
+bool ota_wants_slot(int slot) {
+#if ENABLE_ESP_OTA == 1
+  if (ota_type() == 0) return false;
+  OtaState o;
+  ota_read_state(o);
+  if (o.phase == 'D' || o.phase == 'I' || o.phase == 'T') return true;
+  return ota_check_slot(slot);
+#else
+  (void)slot;
+  return false;
+#endif
 }
 
 static void ota_download(const char *stn, const esp_partition_t *part) {
@@ -754,6 +778,27 @@ void ota_slot_step(int slot) {
     snprintf(answer, sizeof(answer), "%.*s", blen < 79 ? blen : 79, (const char *)body);
     if (with_report && strncmp(answer, "OTA ", 4) == 0) health_report_sent();
   }
+  // v7.04: a unit stopped by SMS (VARSHA STOP) sends no records, so a new image on trial could never
+  // deliver one: it stayed on trial for good (neither kept nor given back) and checked every slot. For
+  // such a unit an answer from the office is the proof the new image works: it is kept. No answer in
+  // OTA_CONFIRM_SLOTS checks in a row: it goes back to the old image, as for a unit that delivers nothing.
+  static RTC_DATA_ATTR uint8_t muted_trial_misses = 0;
+  if (st.phase != 'T' || !live_post_muted) {
+    muted_trial_misses = 0;
+  } else if (strncmp(answer, "OTA ", 4) == 0) {
+    muted_trial_misses = 0;
+    st.phase = '-';
+    st.crashes = 0;
+    ota_save();
+    esp_ota_mark_app_valid_cancel_rollback();
+    debugln("[OTA] New firmware (sending stopped by SMS) reached the office: confirmed.");
+  } else if (++muted_trial_misses >= OTA_CONFIRM_SLOTS) {
+    muted_trial_misses = 0;
+    ota_sock_close();
+    xSemaphoreGive(modemMutex);
+    ota_go_back("sending stopped and no office answer in 2 h", OTA_WHY_NODATA);
+    return;
+  }
   if (strncmp(answer, "OTA ", 4) != 0) {
     debugf("[OTA] No answer from %s (HTTP %d)\n", ota_server_host(), status);
   } else {
@@ -773,9 +818,7 @@ void ota_slot_step(int slot) {
     } else if (st.phase == 'T') {
       // v6.61: a new image on trial keeps its trial (and its way back) until it has delivered a record
       debugln("[OTA] New firmware on trial: another download waits until it is confirmed.");
-    } else if (wait[0] == 'b') {
-      debugf("[OTA] Download put off: battery %s V.\n", wait + 1);
-    } else if (wait[0] == 'q') {
+    } else if (wait[0] == 'q') {   // v7.04: the battery wait ('b') removed: no battery check for updates
       debugf("[OTA] Download put off: %s record(s) still to send first.\n", wait + 1);
     } else {
       if (st.phase != 'D' || st.file_crc != fcrc || st.size != size) {

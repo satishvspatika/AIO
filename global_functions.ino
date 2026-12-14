@@ -21,9 +21,50 @@ void trim_whitespace(char *str) {
   }
 }
 
+// v7.04: a real key pressed since `since` (millis()). Only what the keypad task records as a key press
+// (key_press_ms), never "screen on" or "woken by a key" (those stay set when the screen is on from modem
+// noise, or when the keypad task was skipped by the crash-loop guard, and would block every sleep). Nuvoton:
+// also a key byte waiting on its UART ('1'-'6'), which the keypad task does not read while this runs.
+static bool key_pressed_since(uint32_t since) {
+  const uint32_t k = key_press_ms;
+  if (k != 0 && (int32_t)(k - since) >= 0) return true;
+#if USE_NUVOTON_UI == 1
+  if (Serial1.available()) {
+    const int c = Serial1.peek();
+    if (c >= '1' && c <= '6') return true;
+  }
+#endif
+  return false;
+}
+
+// v7.04: sleep called off after the sequence began; modem_off: the modem was already shut down
+static void sleep_cancel(const char *why, bool modem_off) {
+  debugf("[PWR] Sleep cancelled: %s.\n", why);
+  if (modem_off) {
+    portENTER_CRITICAL(&syncMux);
+    gprs_mode = eGprsInitial;   // the modem is off now: the next slot must start it again
+    portEXIT_CRITICAL(&syncMux);
+  }
+  lcd_reassert = true;          // the sequence may have blanked the screen or turned its light off
+  __atomic_store_n(&sleep_sequence_active, false, __ATOMIC_RELEASE);
+  set_sys_status("IDLE");
+}
+
 void start_deep_sleep() {
     set_sys_status("SLEEPING");
+    // v7.04: keys from 1 s before this count (the loop's sleep check ran ~50 ms ago)
+    const uint32_t seq_from = millis() - 1000;
     __atomic_store_n(&sleep_sequence_active, true, __ATOMIC_RELEASE); // [v5.77 Signal] Block background syncs
+    // v7.04: the loop checked these 50 ms ago, without a lock: a send or file write may have begun since.
+    // Sleeping now would cut the modem in the middle of a send (the record's upload lost with it).
+    if (uxSemaphoreGetCount(modemMutex) == 0 || uxSemaphoreGetCount(fsMutex) == 0) {
+      sleep_cancel("modem or file lock taken since the sleep check", false);
+      return;
+    }
+    if (key_pressed_since(seq_from)) {   // v7.04 (user, 14 Dec 2026): a key wins over sleep
+      sleep_cancel("key pressed", false);
+      return;
+    }
     // v5.75: Self-Healing Maintenance — Reset crash guard on 'Golden Path' success.
     // If we've made it this far, the system has successfully completed its duties.
     diag_crash_count = 0;
@@ -42,20 +83,18 @@ void start_deep_sleep() {
   if (health_in_progress || ota_writing_active || snap_busy || 
       (snap_sync != eHttpStop && snap_sync != eSMSStop && snap_sync != eExceptionHandled && snap_sync != eSyncModeInitial) || 
       snap_http) {
-    debugln("[PWR] Communication or Activity in progress. Deferring sleep.");
-    __atomic_store_n(&sleep_sequence_active, false, __ATOMIC_RELEASE); // [v5.77 Signal Reset] Release background syncs
+    sleep_cancel("communication or activity in progress", false); // v7.04: status back to IDLE
     return;
   }
   
   // v5.85: Final gprs_started check. If we are NOT in eHttpStop but gprs is active, defer.
   if (snap_gprs && snap_sync != eHttpStop) {
-    debugln("[PWR] Modem starting or searching. Deferring sleep.");
-    __atomic_store_n(&sleep_sequence_active, false, __ATOMIC_RELEASE); // [v5.77 Signal Reset]
+    sleep_cancel("modem starting or searching", false); // v7.04: status back to IDLE
     return;
   }
 
 #if USE_NUVOTON_UI == 1
-  if (wired == 1) {
+  { // v7.04: "wired" (always 1) removed
     if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(I2C_MUTEX_WAIT_TIME)) == pdTRUE) {
       lcd.clear();
       lcd.noBacklight();
@@ -63,7 +102,7 @@ void start_deep_sleep() {
     }
   }
 #else
-  if (wired == 1) {
+  { // v7.04: "wired" (always 1) removed
     if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(I2C_MUTEX_WAIT_TIME)) ==
         pdTRUE) {
       lcd.clear();
@@ -98,16 +137,25 @@ void start_deep_sleep() {
   int final_sync = sync_mode;
   portEXIT_CRITICAL(&syncMux);
   if (final_sync != eHttpStop && final_sync != eSyncModeInitial && final_sync != eSMSStop && final_sync != eExceptionHandled) {
-     debugln("[PWR] [CRIT] New cycle started during shutdown! Aborting Power-Cut.");
-     __atomic_store_n(&sleep_sequence_active, false, __ATOMIC_RELEASE); // [v5.77 Signal Reset]
+     sleep_cancel("a new cycle started during shutdown", false); // v7.04: also redraws the screen
      return; // Emergency Abort
   }
 
   // Ensure GPRS is shut down gracefully ALWAYS before cutting power
   esp_task_wdt_reset();
-  graceful_modem_shutdown();
+  if (!graceful_modem_shutdown()) {   // v7.04: another task holds the modem: do not cut it
+    sleep_cancel("modem in use", false);
+    return;
+  }
   esp_task_wdt_reset();
   delay(100);
+
+  // v7.04 (user, 14 Dec 2026: pressed a key, saw INITIALIZING, and the unit went to sleep anyway): a key
+  // pressed while the modem powered down (that alone can take ~10 s) cancels the sleep
+  if (key_pressed_since(seq_from)) {
+    sleep_cancel("key pressed while the modem shut down", true);
+    return;
+  }
   health_note_awake(millis()); // v6.57: the day's average time awake
 
   // SELF-HEALING: Force GPIO 26 and 32 to stay strictly LOW during sleep
@@ -509,80 +557,6 @@ bool copyFilesFromSPIFFSToSD(const char *dirname) {
   return (failCount == 0); // Return true if all attempted operations succeeded (or nothing to copy)
 }
 
-void removeFilesFromSPIFFS(const char *dirname) {
-  if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(5000)) != pdTRUE) {
-    debugln("[SPIFFS] Mutex Timeout: removeFilesFromSPIFFS aborted.");
-    return;
-  }
-  File root = SPIFFS.open(dirname);
-  if (!root) {
-    debugln("Failed to open directory");
-    xSemaphoreGive(fsMutex); 
-    return;
-  }
-  if (!root.isDirectory()) {
-    debugln("Not a directory");
-    xSemaphoreGive(fsMutex);
-    return;
-  }
-
-  File file = root.openNextFile();
-  while (file) {
-    esp_task_wdt_reset();
-    char fileName[64];
-    strncpy(fileName, file.name(), sizeof(fileName)-1);
-    fileName[sizeof(fileName)-1] = '\0';
-    
-    if (strstr(fileName, ".txt") != NULL) {
-      debug("Deleting: ");
-      debugln(fileName);
-      SPIFFS.remove(fileName);
-    }
-    file.close(); // v5.49 Build 5: FIX LEAK
-    file = root.openNextFile();
-  }
-  xSemaphoreGive(fsMutex);
-}
-
-void delete_multiple_files(const char *station) {
-  if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(5000)) != pdTRUE) {
-    debugln("[SPIFFS] Mutex Timeout: delete_multiple_files aborted.");
-    return;
-  }
-  File root = SPIFFS.open("/");
-  if (!root) {
-    debugln("Failed to open directory for deletion scan");
-    xSemaphoreGive(fsMutex);
-    return;
-  }
-  
-  // v5.65 P1 Fix: Collect matching filenames into a buffer first. 
-  // SPIFFS (and LittleFS) iterators can become invalid or skip entries 
-  // if you remove files during an openNextFile() traversal.
-  File file = root.openNextFile();
-  while (file) {
-    esp_task_wdt_reset();
-    char fName[64];
-    strncpy(fName, file.name(), sizeof(fName)-1);
-    fName[sizeof(fName)-1] = '\0';
-    
-    if (strstr(fName, station) != NULL) {
-      debugf1("[SPIFFS] Deleting matching file: %s\n", fName);
-      file.close(); // Close explicitly before removing
-      SPIFFS.remove(fName);
-      // v5.65 P1 Fix: After removal, iterator might be invalid on some systems.
-      // Re-opening root to resume safe traversal is more robust than collecting 48 Strings.
-      root.close();
-      root = SPIFFS.open("/"); 
-    } else {
-      file.close();
-    }
-    file = root.openNextFile();
-  }
-  root.close();
-  xSemaphoreGive(fsMutex);
-}
-
 void get_chip_id() {
   uint64_t chipid = ESP.getEfuseMac();
   snprintf(chip_id, sizeof(chip_id), "%04X%08X", (uint16_t)(chipid >> 32),
@@ -739,182 +713,6 @@ bool isDigitStr(const char *s) {
   }
   return true;
 }
-// --- Rainfall Integrity Check (v5.46) ---
-// Verifies if cum_rf = prev_cum_rf + inst_rf for all records in the daily file.
-// Also detects if cum_rf has unexpectedly reset to zero.
-void checkRainfallIntegrity() {
-  if (SYSTEM == 1)
-    return; // No rainfall for TWS
-
-  // If cur_file is not initialized, try to construct it using the current RTC time
-  if (cur_file[0] == '\0') {
-    int cur_dd, cur_mm, cur_yy, curr_h, curr_m;
-    portENTER_CRITICAL(&rtcTimeMux);
-    cur_dd = current_day;
-    cur_mm = current_month;
-    cur_yy = current_year;
-    curr_h = (current_hour < 24) ? current_hour : 0;
-    curr_m = (current_min < 60) ? current_min : 0;
-    portEXIT_CRITICAL(&rtcTimeMux);
-
-    if (cur_yy >= 2025) {
-      int curr_sNum = (curr_h * 4 + curr_m / 15 + 61) % 96;
-      if (curr_sNum <= 60) {
-        next_date(&cur_dd, &cur_mm, &cur_yy);
-      }
-      snprintf(cur_file, sizeof(cur_file), "/%s_%04d%02d%02d.txt", station_name, cur_yy, cur_mm, cur_dd);
-#if DEBUG == 1
-      debugf("[RainCheck] cur_file was empty, dynamically initialized to %s\n", cur_file);
-#endif
-    }
-  }
-
-  if (cur_file[0] == '\0' || !SPIFFS.exists(cur_file)) {
-    debugf1("[RainCheck] File %s not found. Skipping integrity check.\n",
-            cur_file);
-    return;
-  }
-
-  File file = SPIFFS.open(cur_file, FILE_READ);
-  if (!file) {
-    debugln("[RainCheck] Failed to open file for integrity check.");
-    return;
-  }
-
-  float prev_cum = 0;
-  bool first_record = true;
-  char line[128];
-
-  while (file.available()) {
-    int l = file.readBytesUntil('\n', line, sizeof(line) - 1);
-    line[l] = '\0';
-    if (l < 10)
-      continue; // Skip trash
-
-    // Parse CSV fields
-    char *p = line;
-    int field = 0;
-    int sample_no = -1;
-    float inst = 0, cum = 0;
-
-    char *saveptr = NULL;
-    char *token = strtok_r(p, ",", &saveptr);
-    while (token != NULL) {
-      if (field == 0)
-        sample_no = atoi(token);
-      else if (field == 3) {
-        if (SYSTEM == 0)
-          inst = atof(token);
-        else if (SYSTEM == 2)
-          cum = atof(token); // SYSTEM 2: Field 3 is Cum_RF
-      } else if (field == 4 && SYSTEM == 0) {
-        cum = atof(token); // SYSTEM 0: Field 4 is Cum_RF
-      }
-      token = strtok_r(NULL, ",", &saveptr);
-      field++;
-    }
-
-    if (sample_no == -1)
-      continue;
-
-    // Reset detection: If cum drops below prev_cum (and it's not Sample 0)
-    if (!first_record && sample_no > 0) {
-      if (cum < prev_cum - 0.01) {
-        diag_rain_reset = true;
-#if DEBUG == 1
-        debugf("[RainCheck] RESET detected @ Sample %d (%.2f < %.2f)\n",
-               sample_no, cum, prev_cum);
-#endif
-      }
-
-      // Calculation detection: cum = prev_cum + inst (TRG Only)
-      if (SYSTEM == 0) {
-        if (abs(cum - (prev_cum + inst)) > 0.05) {
-          diag_rain_calc_invalid = true;
-#if DEBUG == 1
-          debugf("[RainCheck] CALC error @ Sample %d: %.2f != %.2f + %.2f\n",
-                 sample_no, cum, prev_cum, inst);
-#endif
-        }
-      }
-    }
-
-    prev_cum = cum;
-    first_record = false;
-  }
-
-  file.close();
-}
-
-// v5.49 analyzeFileHealth: Updates Net Data Count and flags alarms only if
-// STILL missing from server
-void analyzeFileHealth(uint32_t *mask, int *outNetCount, bool *hasUnresolvedPD,
-                       bool *hasUnresolvedNDM) {
-  *outNetCount = 0;
-  *hasUnresolvedPD = false;
-  *hasUnresolvedNDM = false;
-
-  // v5.79: Torn Time Read Fix
-  struct tm snapshot;
-  getTimeSnapshot(&snapshot);
-  int current_s_idx = snapshot.tm_hour * 4 + snapshot.tm_min / 15;
-  current_s_idx = (current_s_idx + 61) % 96;
-
-  int ndm_missing = 0;
-  for (int i = 0; i < 96; i++) {
-    bool delivered = (mask[i / 32] & (1UL << (i % 32)));
-
-    if (delivered) {
-      (*outNetCount)++;
-    } else {
-      // Alarm Flag: Only trigger if the sample is in the PAST and NOT delivered
-      // (Server Side)
-      bool isPast = (mask == diag_sent_mask_prev) ? true : (i < current_s_idx);
-      if (isPast) {
-        // Night Data Tracking: 9:15 PM (Sample 50) to 6:00 AM (Sample 85) = 36 slots
-        if (i >= 50 && i <= 85) {
-          *hasUnresolvedNDM = true;
-          ndm_missing++;
-        }
-      }
-    }
-  }
-
-  if (mask == diag_sent_mask_prev) {
-    diag_ndm_count_prev = ndm_missing;
-  } else {
-    diag_ndm_count = ndm_missing;
-  }
-
-  // v5.68: Threshold 86 (Only flag PD if more than 10 slots are missing)
-  if (mask == diag_sent_mask_prev && *outNetCount < 86) {
-    *hasUnresolvedPD = true;
-  }
-
-  // CDM Calculation: Only judge the deadline if we are analyzing the CLOSED day
-  // (prev)
-  if (mask == diag_sent_mask_prev) {
-    if (mask[2] & (1UL << (95 % 32))) {
-      strcpy(diag_cdm_status, "OK");
-    } else {
-      strcpy(diag_cdm_status, "FAIL");
-    }
-  } else {
-    // For the CURRENT Met Day, we don't judge CDM until 08:30 AM tomorrow.
-    // We only set it to OK here; it doesn't overwrite the 'Official' Prev
-    // status.
-  }
-
-  const char *dayLabel = (mask == diag_sent_mask_prev) ? "YDY" : "TDY";
-
-#if DEBUG == 1
-  debugf("[HealthScan %s] NetCount: %d | CDM: %s | PD: %s | NDM: %s\n",
-         dayLabel, *outNetCount, diag_cdm_status,
-         (*hasUnresolvedPD ? "FAIL" : "OK"),
-         (*hasUnresolvedNDM ? "FAIL" : "OK"));
-#endif
-}
-
 // One-time reconstruction of sent masks from SPIFFS files (Session Recovery)
 RTC_DATA_ATTR bool backfill_done = false;
 
@@ -1113,6 +911,8 @@ void subtractUnsentFromMask(const char *uFile) {
       (strstr(uFile, ".kwd") != NULL || strstr(uFile, ".swd") != NULL ||
        strstr(uFile, "ftpunsent") != NULL);
 
+  // v7.04: records before the backlog pointer have been sent. Caller holds fsMutex (reconstructSentMasks).
+  const long sent_upto = load_unsent_pointer_locked();
   char line_buf[128];
   while (f.available()) {
     esp_task_wdt_reset(); // v7.80: Handle massive backlog files without timeout
@@ -1122,11 +922,10 @@ void subtractUnsentFromMask(const char *uFile) {
     int l = f.readBytesUntil('\n', line_buf, sizeof(line_buf) - 1);
     line_buf[l] = '\0';
     
-#if SYSTEM == 0
+    // v7.04: every system (all send their backlog from /unsent.txt since v6.56; was SYSTEM 0 only)
     if (strstr(uFile, "unsent.txt") && !strstr(uFile, "ftpunsent.txt")) {
-        if (pos < (long)unsent_pointer_count) continue;
+        if (pos < sent_upto) continue; // v7.04: the saved pointer (unsent_pointer_count is 0 after a boot)
     }
-#endif
 
     if (l < 10) continue;
 
@@ -1324,104 +1123,6 @@ void reconstructSentMasks(bool alreadyLocked) {
     xSemaphoreGive(fsMutex);
 }
 
-// v5.48 reconciles delivered data after successful FTP upload
-// v7.53: Fixed to handle both CSV records (sampleNo,DATE...) and FTP records
-// (stnId;DATE,TIME;...) with correct sampleNo back-calculation.
-void markFileAsDelivered(const char *fileName, bool alreadyLocked) {
-  if (!alreadyLocked) {
-    if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(5000)) != pdTRUE) {
-      debugln("[SPIFFS] Mutex Timeout: Skipping markFileAsDelivered");
-      return;
-    }
-  }
-  if (!SPIFFS.exists(fileName)) {
-    if (!alreadyLocked) xSemaphoreGive(fsMutex);
-    return;
-  }
-  File f = SPIFFS.open(fileName, FILE_READ);
-  if (!f) {
-    if (!alreadyLocked) xSemaphoreGive(fsMutex);
-    return;
-  }
-  // Detect format from extension: .kwd/.swd = FTP (semicolon), else CSV
-  bool isFtpFile =
-      (strstr(fileName, ".kwd") != NULL || strstr(fileName, ".swd") != NULL ||
-       strstr(fileName, "ftpunsent") != NULL);
-
-  while (f.available()) {
-    esp_task_wdt_reset(); 
-    vTaskDelay(pdMS_TO_TICKS(1)); 
-    
-    char line_buf[128];
-    int l = f.readBytesUntil('\n', line_buf, sizeof(line_buf) - 1);
-    line_buf[l] = '\0';
-    trim_whitespace(line_buf); // v5.81 Surgical: Hardened trim
-
-    if (strlen(line_buf) < 10)
-      continue;
-
-    int sNum = -1;
-    int d_year = current_year, d_month = current_month, d_day = current_day;
-
-    if (isFtpFile) {
-      char *semi1 = strchr(line_buf, ';');
-      if (!semi1) continue;
-      
-      int h, m;
-      // Parse Date/Time: YYYY-MM-DD;HH:MM (Handles both ; and , separators)
-      if (sscanf(semi1 + 1, "%d-%d-%d", &d_year, &d_month, &d_day) == 3) {
-         char *timePart = strpbrk(semi1 + 11, ";,"); // Find separator after date
-         if (timePart && sscanf(timePart + 1, "%d:%d", &h, &m) == 2) {
-            sNum = (h * 60 + m) / 15;
-         }
-      }
-    } else {
-      // CSV format: sampleNo,YYYY-MM-DD,HH:MM,...
-      if (sscanf(line_buf, "%d,%d-%d-%d", &sNum, &d_year, &d_month, &d_day) < 4) {
-         continue;
-      }
-    }
-    
-    if (sNum < 0 || sNum > 95) continue;
-
-    if (sNum >= 0 && sNum <= 95) {
-      // v5.49 Build 5: STRICT DATE VERIFICATION
-      // Calculate 'NOW' meteorological close date
-      int cur_dd = current_day, cur_mm = current_month, cur_yy = current_year;
-      int curr_h = (current_hour < 24) ? current_hour : 0;
-      int curr_m = (current_min < 60) ? current_min : 0;
-      int curr_sNum = (curr_h * 4 + curr_m / 15 + 61) % 96;
-      if (curr_sNum <= 60) {
-        next_date(&cur_dd, &cur_mm, &cur_yy);
-      }
-
-      // Calculate 'RECORD' meteorological close date
-      int rec_dd = d_day, rec_mm = d_month, rec_yy = d_year;
-      if (sNum <= 60) {
-        next_date(&rec_dd, &rec_mm, &rec_yy);
-      }
-
-      bool isToday = (cur_yy == rec_yy && cur_mm == rec_mm && cur_dd == rec_dd);
-
-      if (isToday) {
-        if (!(diag_sent_mask_cur[sNum / 32] & (1UL << (sNum % 32)))) {
-          diag_sent_mask_cur[sNum / 32] |= (1UL << (sNum % 32));
-          if (diag_ftp_success_count < 96) diag_ftp_success_count++;
-          if (diag_net_data_count < 96) diag_net_data_count++;   // v5.65 P5: Update Live count
-        }
-      } else {
-        if (!(diag_sent_mask_prev[sNum / 32] & (1UL << (sNum % 32)))) {
-          diag_sent_mask_prev[sNum / 32] |= (1UL << (sNum % 32));
-          if (diag_ftp_success_count_prev < 96) diag_ftp_success_count_prev++;
-          if (diag_net_data_count_prev < 96) diag_net_data_count_prev++;    // v5.65 P5
-        }
-      }
-    }
-  }
-  f.close();
-  debugf1("[GoldenData] Marked records from %s as DELIVERED.\n", fileName);
-  if (!alreadyLocked) xSemaphoreGive(fsMutex);
-}
 void reset_all_diagnostics() {
   debugln("[SYS] Resetting all diagnostic counters...");
   day_cum_wipe(); // v7.02: DELETE DATA / factory reset: the day's total starts at 0
@@ -1725,17 +1426,11 @@ bool gprs_bat_below(float limit) {
   return gb_believed(v) && v < limit;
 }
 
-// Below limit on a unit known to have a divider (SEND STATUS / GPS, SD FW install): a unit that may
-// have none is never refused for a reading that may mean nothing.
+// Below limit on a unit known to have a divider. v7.04: used only for the LCD / web page warning
+// "GPRS BATTERY LOW" (a unit with nothing on the pin showed it from a floating reading); nothing is
+// refused for the battery any more (SMS, OTA, SD card install).
 bool gprs_bat_low_known(float limit) {
   return gb_real_seen && gprs_bat_below(limit);
-}
-
-// SEND STATUS / SEND GPS (keypad or SMS command): refused only on a unit known to have a divider.
-// A unit that has not shown real readings may have none (healthy battery, low reading); if its modem
-// battery really is weak the SMS just fails: the ESP32 has its own battery.
-bool gprs_bat_low_for_sms() {
-  return gprs_bat_low_known(GPRS_BAT_LOW_V);
 }
 
 bool gprs_bat_slot_decide() {
@@ -1763,11 +1458,13 @@ bool gprs_bat_slot_decide() {
   }
   if (gb_low_slots < 9999) gb_low_slots++;
   // The first low slot is a try too: after an install or SD update (a restart) the engineer sees data
-  // in the first slot on a unit without a divider; also the first slot of a new day.
-  if (!gb_real_seen && (gb_low_slots == 1 || gb_low_slots % GPRS_BAT_TRY_EVERY == 0)) {
+  // in the first slot; also the first slot of a new day (unit not marked, see gprs_bat_slot_close).
+  // v7.04: marked units too (a floating pin can earn the mark: such a unit never sent again).
+  if (gb_low_slots == 1 || gb_low_slots % GPRS_BAT_TRY_EVERY == 0) {
     gb_try_slot = true;
     gb_try_day = gb_today();
-    debugf("[PWR] GPRS battery reads %.2f V but has never shown a real reading: trying this slot.\n", v);
+    debugf("[PWR] GPRS battery reads %.2f V (%s): trying this slot.\n", v,
+           gb_real_seen ? "divider marked fitted" : "never shown a real reading");
     return false;
   }
   return true;
@@ -1778,6 +1475,11 @@ void gprs_bat_slot_close(bool delivered) {
   gb_try_slot = false;
   if (!delivered) {
     debugln("[PWR] Battery try delivered nothing: Survival Mode stays.");
+    return;
+  }
+  if (gb_real_seen) {
+    // v7.04: a marked unit: the slot and the backlog went; Survival Mode carries on (next try in 2 h)
+    debugln("[PWR] Battery try delivered (divider marked fitted): Survival Mode carries on, next try in 2 h.");
     return;
   }
   gb_not_believed_day = gb_try_day;
@@ -1810,6 +1512,57 @@ void save_unsent_pointer_locked(long ptr) {
 // whatever was cut meanwhile (the fsMutex is not held during the send).
 volatile long backlog_cut_total = 0;
 
+// v7.04: deletes every file in SPIFFS that keep() does not keep (keep gets the name with its leading
+// '/'). Caller holds fsMutex. Names are collected first and deleted after the directory walk, in passes
+// until nothing is left to delete: a file removed in the middle of a walk can make SPIFFS skip the next
+// entry, so the wipes (DELETE DATA, ERASE_DATA, new station ID or resolution) used to leave files behind.
+int spiffs_wipe_locked(bool (*keep)(const char *path)) {
+  int removed = 0;
+  for (int pass = 0; pass < 32; pass++) {
+    char names[24][48];
+    int cnt = 0;
+    File root = SPIFFS.open("/");
+    if (!root) break;
+    for (File f = root.openNextFile(); f && cnt < 24; f = root.openNextFile()) {
+      const char *n = f.name();
+      snprintf(names[cnt], sizeof(names[cnt]), "%s%s", n[0] == '/' ? "" : "/", n);
+      f.close();
+      if (!keep(names[cnt])) cnt++;
+    }
+    root.close();
+    if (cnt == 0) break;
+    for (int i = 0; i < cnt; i++) {
+      if (SPIFFS.remove(names[i])) removed++;
+    }
+    esp_task_wdt_reset();
+  }
+  return removed;
+}
+
+// The unit's identity and resolution, kept by every wipe
+bool spiffs_keep_identity(const char *p) {
+  return !strcmp(p, "/station.txt") || !strcmp(p, "/station.doc") || !strcmp(p, "/rf_fw.txt") ||
+         !strcmp(p, "/rf_res.txt");
+}
+
+// v7.04: the whole backlog deleted (keypad CLEAR BACKLOG, DELETE DATA, a new station ID or resolution,
+// SMS ERASE_DATA). Caller holds fsMutex. Counted as a cut of the whole file: a backlog send in progress
+// then saves its pointer as 0, not its old place in the deleted file (records queued after the wipe sat
+// below that stale pointer, were taken as sent, and the file was deleted with them).
+void backlog_wipe_locked() {
+  File f = SPIFFS.open("/unsent.txt", FILE_READ);
+  if (f) {
+    backlog_cut_total += (long)f.size();
+    f.close();
+  }
+  SPIFFS.remove("/unsent.txt");
+  SPIFFS.remove("/ftpunsent.txt");
+  SPIFFS.remove("/unsent_pointer.txt");
+  SPIFFS.remove("/unsent_ptr.tmp");
+  unsent_pointer_count = 0;
+  diag_backlog_total = 0;
+}
+
 // Moves the backlog pointer past a record that was read when backlog_cut_total was
 // cut_at_fetch. Takes fsMutex.
 void advance_backlog_pointer(long next_record_pos, long cut_at_fetch) {
@@ -1820,6 +1573,62 @@ void advance_backlog_pointer(long next_record_pos, long cut_at_fetch) {
   long ptr = next_record_pos - (backlog_cut_total - cut_at_fetch);
   save_unsent_pointer_locked(ptr < 0 ? 0 : ptr);
   xSemaphoreGive(fsMutex);
+}
+
+// v7.04: one record (a whole line, "\r\n" included) added to the end of the backlog. The caller
+// holds fsMutex. True only when the whole line is in the file. Every place that queues a record
+// marks it queued (last_unsent_sampleNo) only on true: a write that failed (file not opened, flash
+// full) used to be marked all the same, so no later path queued it and the record never reached
+// the server. A line cut by a full flash is joined to the next one; the sender takes the whole
+// record at the end of such a line (v7.02), so only the cut one is lost.
+bool backlog_append_locked(const char *line) {
+  const size_t n = line ? strlen(line) : 0;
+  if (n < 10) return false;
+  pruneFile("/unsent.txt", (size_t)BACKLOG_MAX_RECORDS * record_length, true);
+  File f = SPIFFS.open("/unsent.txt", FILE_APPEND);
+  if (!f) {
+    debugln("[Backlog] [ERR] /unsent.txt not opened: record not queued");
+    return false;
+  }
+  const size_t w = f.print(line);
+  f.close();
+  if (w != n) {
+    debugf("[Backlog] [ERR] Record cut (%u of %u bytes written, flash full?)\n", (unsigned)w, (unsigned)n);
+    return false;
+  }
+  if (diag_backlog_total < 999999) diag_backlog_total++;
+  return true;
+}
+
+// v7.04: a backlog record the server keeps refusing is moved to /rejected.txt (kept on the unit,
+// readable from the web page's file list) and the pointer goes past it, both under one fsMutex
+// hold. The file is kept to two parts of BACKLOG_REJECTED_MAX_BYTES (/rejected.txt and
+// /rejected_old.txt). False if fsMutex was busy: the caller stops the loop (the record is not lost
+// and is read again next slot).
+bool backlog_set_aside(const char *rec, long next_record_pos, long cut_at_fetch) {
+  if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(5000)) != pdTRUE) {
+    debugln("[Backlog] fsMutex busy: refused record left in the queue for the next slot");
+    return false;
+  }
+  File old = SPIFFS.open("/rejected.txt", FILE_READ);
+  const size_t sz = old ? old.size() : 0;
+  if (old) old.close();
+  if (sz >= BACKLOG_REJECTED_MAX_BYTES) {
+    SPIFFS.remove("/rejected_old.txt");
+    SPIFFS.rename("/rejected.txt", "/rejected_old.txt");
+  }
+  File f = SPIFFS.open("/rejected.txt", FILE_APPEND);
+  if (f) {
+    f.print(rec);
+    f.print("\r\n");
+    f.close();
+  } else {
+    debugln("[Backlog] [ERR] /rejected.txt not opened: refused record dropped from the queue only");
+  }
+  long ptr = next_record_pos - (backlog_cut_total - cut_at_fetch);
+  save_unsent_pointer_locked(ptr < 0 ? 0 : ptr);
+  xSemaphoreGive(fsMutex);
+  return true;
 }
 
 // v6.56 H-4: the saved backlog pointer (0 if none). Caller holds fsMutex.

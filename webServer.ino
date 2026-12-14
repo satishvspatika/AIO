@@ -1284,7 +1284,7 @@ void handleData() {
 #if USE_NUVOTON_UI == 1
   if (bat_3v3_val >= GPRS_BAT_MIN_REAL_V && bat_3v3_val < 3.0) { /* v7.03 */ if(issues.length()>0) issues += ", "; issues += "MCU BATTERY LOW"; }
 #endif
-  if (gprs_bat_below(3.6f)) { /* v7.03 */ if(issues.length()>0) issues += ", "; issues += "GPRS BATTERY LOW"; }
+  if (gprs_bat_low_known(3.6f)) { /* v7.03; v7.04: marked units only */ if(issues.length()>0) issues += ", "; issues += "GPRS BATTERY LOW"; }
   
   if (solar_val < 2.0) {
     if(issues.length()>0) issues += ", ";

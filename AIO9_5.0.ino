@@ -28,9 +28,10 @@
 #include <rom/rtc.h>
 #include <esp_flash.h>
 #include "esp_ota_ops.h"   // v6.63: esp_app_get_description(), esp_ota_get_partition_description()
+#include "esp_system.h"    // v7.04: esp_system_abort() in the stack overflow hook
+static void crash_loop_rest(); // v7.04 (defined at the end of this file)
 
 
-int wired = 1; // Integrated is 1 or Standalone LCD module is 0
 const int chipSelect = SS;
 bool ws_ok = true;
 volatile bool wd_ok = true; // WD sensor wired on all KSNDMC_TWS field units
@@ -40,6 +41,8 @@ TaskHandle_t gprs_h; // http,sms,ftp,dota
 volatile bool primary_data_delivered = false;
 RTC_DATA_ATTR volatile bool skip_primary_http = false; // v5.50: Survive warm resets (volatile Fix)
 volatile bool sleep_sequence_active = false; // v5.77: Sleep Gate signal
+volatile uint32_t key_press_ms = 0; // v7.04: millis() of the last real key press (0: none), set by the keypad task
+volatile bool lcd_reassert = false; // v7.04: a cancelled sleep may have blanked the screen: the keypad task redraws it
 RTC_DATA_ATTR int rtc_daily_sync_count = 0; // v5.77: Daily sync retry cap
 volatile bool force_delete_data = false;     // VARSHA ERASE_DATA (sms_remote.ino)
 
@@ -192,8 +195,6 @@ SemaphoreHandle_t serialMutex = NULL;
 SemaphoreHandle_t modemMutex = NULL;
 SemaphoreHandle_t fsMutex = NULL;
 RTC_DS1307 rtc;
-DRAM_ATTR portMUX_TYPE timerMux0 = portMUX_INITIALIZER_UNLOCKED;
-DRAM_ATTR portMUX_TYPE timerMux1 = portMUX_INITIALIZER_UNLOCKED;
 DRAM_ATTR portMUX_TYPE timerMux2 = portMUX_INITIALIZER_UNLOCKED;
 DRAM_ATTR portMUX_TYPE windMux = portMUX_INITIALIZER_UNLOCKED;
 DRAM_ATTR portMUX_TYPE rtcTimeMux = portMUX_INITIALIZER_UNLOCKED;
@@ -208,12 +209,6 @@ TaskHandle_t rtcRead_h;
 #if ENABLE_WEBSERVER == 1
 TaskHandle_t webServer_h;
 #endif
-
-void IRAM_ATTR ext0_isr() {
-  portENTER_CRITICAL_ISR(&timerMux0);
-  wakeup_reason_is = ext0;
-  portEXIT_CRITICAL_ISR(&timerMux0);
-}
 
 // v7.93: This is a reserved block for ULP code.
 // It is placed here to prevent newly recovered counts from being wiped by the first-boot
@@ -282,7 +277,6 @@ RTC_DATA_ATTR bool diag_rain_calc_invalid = false;
 RTC_DATA_ATTR bool diag_rain_reset = false;
 RTC_DATA_ATTR bool diag_wd_fail = false;
 RTC_DATA_ATTR int diag_consecutive_http_fails = 0;
-RTC_DATA_ATTR int last_ftp_unsent_sampleNo = -1; // v5.77: Persistent FTP Dedup
 RTC_DATA_ATTR int diag_daily_http_fails = 0;
 RTC_DATA_ATTR int diag_http_present_fails = 0;
 RTC_DATA_ATTR int diag_http_cum_fails = 0;
@@ -484,21 +478,18 @@ void setup() {
   esp_task_wdt_reset();
 
   // Initialize Mutexes first to prevent NULL pointer dereference in early tasks
-  i2cMutex = xSemaphoreCreateMutex();
-  if (i2cMutex != NULL)
-    xSemaphoreGive(i2cMutex);
+  // v7.04: a mutex that cannot be created leaves every lock call on NULL: restart and try again
+  i2cMutex = xSemaphoreCreateMutex(); // created free (v7.04: the extra give after it removed: it only failed)
 
-  serialMutex = xSemaphoreCreateMutex();
-  if (serialMutex != NULL)
-    xSemaphoreGive(serialMutex);
+  serialMutex = xSemaphoreCreateMutex(); // created free (v7.04: the extra give after it removed: it only failed)
 
-  fsMutex = xSemaphoreCreateMutex();
-  if (fsMutex != NULL)
-    xSemaphoreGive(fsMutex);
+  fsMutex = xSemaphoreCreateMutex(); // created free (v7.04: the extra give after it removed: it only failed)
 
-  modemMutex = xSemaphoreCreateMutex();
-  if (modemMutex != NULL)
-    xSemaphoreGive(modemMutex);
+  modemMutex = xSemaphoreCreateMutex(); // created free (v7.04: the extra give after it removed: it only failed)
+  if (!i2cMutex || !serialMutex || !fsMutex || !modemMutex) { // v7.04: no memory: every lock call would fail
+    delay(1000);
+    ESP.restart();
+  }
 
   // v5.77 Hardened [UI-WAKE]: Instant LCD Activation
   // Unconditionally power on LCD at cold boot/key wakeup, but keep OFF on timer wakeup
@@ -510,7 +501,7 @@ void setup() {
           wakeup_reason_is = ext0; // v5.77: Pre-anchor reason for task inheritance
       }
       // Create UI task early so INITIALIZING... splash is shown immediately during boot
-      if (wired == 1 && lcdkeypad_h == NULL) {
+      if (lcdkeypad_h == NULL) {
           if (xTaskCreatePinnedToCore(lcdkeypad, "lcdkeypadTask", 6144, NULL, 3, &lcdkeypad_h, 0) != pdPASS) {
               debugln("[BOOT] [ERR] lcdkeypadTask creation failed.");
           }
@@ -570,49 +561,7 @@ void setup() {
   if (rr == POWERON_RESET || rr == EXT_CPU_RESET) {
     debugf("[BOOT] Fresh Start (Reason %d). Initializing RTC variables.\n", (int)rr);
     // v7.02: the kept day total is not cleared here (it is keyed to its day, keep_state.h)
-
-    // v5.50 Bug#10 Fix: Reset diagnostic counters on DELETE DATA (SW_CPU_RESET)
-    // so they don't carry stale values into fresh logs (explains netcount=42 issue)
-    if (false) { // v6.03: Reason 12 (SW Restart) no longer destructive to preserve continuity
-      strcpy(diag_cdm_status, "PENDING");
-      diag_pd_count = 0;
-      diag_ndm_count = 0;
-      diag_net_data_count = 0;
-      diag_net_data_count_prev = 0;
-      diag_http_success_count = 0;
-      diag_http_success_count_prev = 0;
-      diag_ftp_success_count = 0;
-      diag_ftp_success_count_prev = 0;
-      diag_consecutive_http_fails = 0;
-      diag_daily_http_fails = 0;
-      diag_http_present_fails = 0;
-      diag_http_cum_fails = 0;
-      diag_rejected_count = 0;
-      diag_sent_mask_cur[0] = 0; diag_sent_mask_cur[1] = 0; diag_sent_mask_cur[2] = 0;
-      diag_sent_mask_prev[0] = 0; diag_sent_mask_prev[1] = 0; diag_sent_mask_prev[2] = 0;
-      last_processed_sample_idx = -1; // Force scheduler re-entry
-
-      // v7.94: Clear physical ULP counters too (Atomic Word Alignment Guaranteed)
-      rf_count.val = 0;
-      wind_count.val = 0;
-      calib_count.val = 0;
-      total_wind_pulses_32 = 0;
-      last_raw_wind_count = 0;  // P3 fix v5.65: Was a duplicate total_wind_pulses_32=0 — missing reset
-      total_rf_pulses_32 = 0;
-      last_raw_rf_count = 0;    // v6.08: Reset RF anchor to match rf_count.val = 0
-      rtc_daily_cum_rf = 0.0;
-      last_valid_wd = 0;
-
-      // v5.60: Time-aware reset for DELETE DATA
-      int reset_hr = 10;
-      if (diag_rtc_battery_ok) { DateTime now = rtc.now(); reset_hr = now.hour(); }
-      if (reset_hr >= 0 && reset_hr < 6) { last_valid_temp = 18.0; last_valid_hum = 90.0; }
-      else if (reset_hr >= 6 && reset_hr < 12) { last_valid_temp = 21.0; last_valid_hum = 78.0; }
-      else if (reset_hr >= 12 && reset_hr < 18) { last_valid_temp = 24.5; last_valid_hum = 69.0; }
-      else { last_valid_temp = 20.0; last_valid_hum = 86.0; }
-
-      debugln("[BOOT] DELETE DATA detected. All diagnostic and sensor counters cleared.");
-    }
+    // v7.04: a never-run "if (false)" counter reset removed (DELETE DATA wipes them itself)
   } else if (healer_reboot_in_progress) {
     debugln("[BOOT] Maintenance Reboot Recovery. Preserving all Diagnostic & Sensor counters.");
     // healer_reboot_in_progress is reset at the very end of setup
@@ -638,26 +587,6 @@ void setup() {
       strcpy(temp, station_name + 2);
       strcpy(station_name, temp);
     }
-    live_post_muted = prefs.getBool("muted", false);
-    server_mode = prefs.getInt("srv_mode", 0);
-    debugf("Server Mode: %d (%s)\n", server_mode, (server_mode == 0 ? "Server 1 Only" : (server_mode == 1 ? "Server 2 Only" : "Dual Broadcast")));
-    if (live_post_muted) {
-      debugln("[BOOT] Sending stopped by SMS (VARSHA STOP): nothing is sent until VARSHA RESUME.");
-    }
-    
-    // Load Server 2 override from NVS if set
-    Preferences pSrv2; pSrv2.begin("srv-1", true);
-    String s2_h = pSrv2.getString("host", SERVER2_DOMAIN);
-    String s2_p = pSrv2.getString("port", SERVER2_PORT);
-    String s2_path = pSrv2.getString("path", SERVER2_PATH);
-    String s2_k = pSrv2.getString("key", SERVER2_KEY);
-    pSrv2.end();
-    strncpy(secondaryServer.serverName, s2_h.c_str(), sizeof(secondaryServer.serverName)-1);
-    strncpy(secondaryServer.IP, s2_h.c_str(), sizeof(secondaryServer.IP)-1);
-    strncpy(secondaryServer.Port, s2_p.c_str(), sizeof(secondaryServer.Port)-1);
-    strncpy(secondaryServer.Link, s2_path.c_str(), sizeof(secondaryServer.Link)-1);
-    strncpy(secondaryServer.Key, s2_k.c_str(), sizeof(secondaryServer.Key)-1);
-    strcpy(secondaryServer.Format, "json");
     
     strcpy(ftp_station, station_name);
   } else {
@@ -711,6 +640,28 @@ void setup() {
       }
     }
   }
+  // v7.04: loaded whatever the station ID came from (they were read only when it was in NVS already:
+  // on the boot that moved it from SPIFFS, VARSHA STOP, the server mode and Server 2 were not loaded)
+  live_post_muted = prefs.getBool("muted", false);
+  server_mode = prefs.getInt("srv_mode", 0);
+  debugf("Server Mode: %d (%s)\n", server_mode, (server_mode == 0 ? "Server 1 Only" : (server_mode == 1 ? "Server 2 Only" : "Dual Broadcast")));
+  if (live_post_muted) {
+    debugln("[BOOT] Sending stopped by SMS (VARSHA STOP): nothing is sent until VARSHA RESUME.");
+  }
+  
+  // Load Server 2 override from NVS if set
+  Preferences pSrv2; pSrv2.begin("srv-1", true);
+  String s2_h = pSrv2.getString("host", SERVER2_DOMAIN);
+  String s2_p = pSrv2.getString("port", SERVER2_PORT);
+  String s2_path = pSrv2.getString("path", SERVER2_PATH);
+  String s2_k = pSrv2.getString("key", SERVER2_KEY);
+  pSrv2.end();
+  strncpy(secondaryServer.serverName, s2_h.c_str(), sizeof(secondaryServer.serverName)-1);
+  strncpy(secondaryServer.IP, s2_h.c_str(), sizeof(secondaryServer.IP)-1);
+  strncpy(secondaryServer.Port, s2_p.c_str(), sizeof(secondaryServer.Port)-1);
+  strncpy(secondaryServer.Link, s2_path.c_str(), sizeof(secondaryServer.Link)-1);
+  strncpy(secondaryServer.Key, s2_k.c_str(), sizeof(secondaryServer.Key)-1);
+  strcpy(secondaryServer.Format, "json");
   // --- GPS Location Recovery ---
   // v5.82 Platinum: Post-ID Recovery for atomic State-Anchor temp files
   if (strlen(station_name) > 0) {
@@ -913,7 +864,6 @@ void setup() {
 #endif
 
   // RF Resolution Parameterization Logic
-  bool rf_res_changed = false;
   float active_res = 0.5; // Final resolved resolution
   float last_fw_res = 0;  // Last known code hardcode
   float user_res = 0;     // Last saved UI/active resolution
@@ -986,23 +936,37 @@ void setup() {
   } else {
     active_res = DEFAULT_RF_RESOLUTION; // First boot or corrupted file: use compile-time default
   }
-  rf_res_changed = false;
 
   // Cross-sync active_res to BOTH NVS and SPIFFS to ensure full immunity against single-medium wipes
+  // v7.04: written only when different. setup() runs on every wake (96 a day): both files were
+  // rewritten each time (flash wear, and a write cut by a power loss could leave a file empty).
   {
+    auto file_float = [](const char *path) -> float {
+      float v = -1.0f;
+      File f = SPIFFS.open(path, FILE_READ);
+      if (f) {
+        char b[16];
+        const int r = f.readBytes(b, sizeof(b) - 1);
+        b[r > 0 ? r : 0] = '\0';
+        if (r > 0) v = atof(b);
+        f.close();
+      }
+      return v;
+    };
     Preferences rfPrefs;
     rfPrefs.begin("sys-config", false);
-    rfPrefs.putFloat("rf_res", active_res);
+    if (fabsf(rfPrefs.getFloat("rf_res", -1.0f) - active_res) > 0.0005f) rfPrefs.putFloat("rf_res", active_res);
     rfPrefs.end();
 
-    File f = SPIFFS.open("/rf_res.txt", FILE_WRITE);
-    if (f) { f.print(active_res, 2); f.close(); }
-  }
-
-  // Update rf_fw.txt to track current compile-time default (for cross-flash detection only)
-  {
-    File f1 = SPIFFS.open("/rf_fw.txt", FILE_WRITE);
-    if (f1) { f1.print(DEFAULT_RF_RESOLUTION); f1.close(); }
+    if (fabsf(file_float("/rf_res.txt") - active_res) > 0.005f) {
+      File f = SPIFFS.open("/rf_res.txt", FILE_WRITE);
+      if (f) { f.print(active_res, 2); f.close(); }
+    }
+    // rf_fw.txt tracks the compile-time default (for cross-flash detection only)
+    if (fabsf(file_float("/rf_fw.txt") - DEFAULT_RF_RESOLUTION) > 0.005f) {
+      File f1 = SPIFFS.open("/rf_fw.txt", FILE_WRITE);
+      if (f1) { f1.print(DEFAULT_RF_RESOLUTION); f1.close(); }
+    }
   }
 
   RF_RESOLUTION = active_res; // Apply to system
@@ -1272,30 +1236,11 @@ void setup() {
 
       if (isCrossFlash) {
           debugln("[OTA] CROSS-FLASH DETECTED (Different config type). Automating factory wipe...");
-          SPIFFS.remove("/unsent.txt");
-          SPIFFS.remove("/unsent_pointer.txt");
-          SPIFFS.remove("/ftpunsent.txt");
-
-          File root = SPIFFS.open("/"); 
-          File file = root.openNextFile();
-          while(file) {
-              char n[64];
-              strncpy(n, file.name(), sizeof(n)-1); n[sizeof(n)-1] = '\0';
-              if (!(strcmp(n, "station.txt") == 0 || strcmp(n, "rf_fw.txt") == 0 || 
-                    strcmp(n, "station.doc") == 0 || strcmp(n, "rf_res.txt") == 0 || 
-                    strcmp(n, "firmware.doc") == 0 || strcmp(n, "sd_fw_md5.txt") == 0 ||
-                    strcmp(n, "sd_fw_img.txt") == 0 ||
-                    strcmp(n, "sd_fw_ver.txt") == 0)) {
-                  debugf("[OTA] Removing incompatible structure: %s\n", n);
-                  char full_path[128];
-                  if (n[0] == '/') strncpy(full_path, n, sizeof(full_path)-1);
-                  else snprintf(full_path, sizeof(full_path), "/%s", n);
-                  full_path[sizeof(full_path)-1] = '\0';
-                  SPIFFS.remove(full_path);
-              }
-              file.close(); file = root.openNextFile();
-          }
-          root.close();
+          // v7.04: collect, then delete (all of them; a delete in the middle of a walk can skip files)
+          spiffs_wipe_locked([](const char *p) {
+            return spiffs_keep_identity(p) || !strcmp(p, "/firmware.doc") || !strcmp(p, "/sd_fw_md5.txt") ||
+                   !strcmp(p, "/sd_fw_img.txt") || !strcmp(p, "/sd_fw_ver.txt");
+          });
           debugln("[OTA] Wipe complete.");
           day_cum_wipe(); // v7.02: station type changed, records wiped: the day's total starts at 0
           // v6.56: the rain/wind counters are reset only with a cross-flash (their meaning
@@ -1335,176 +1280,35 @@ void setup() {
     }
   }
 
-  // v6.77: Atomic DOTA - Only update if binary AND ready flag exist
-  if (SPIFFS.exists("/firmware.bin")) {
-    if (!SPIFFS.exists("/firmware.ready")) {
-      debugln(
-          "[OTA] [ERR] Found partial firmware.bin without ready flag. Deleting.");
-      SPIFFS.remove("/firmware.bin");
-    } else {
-      File firmware = SPIFFS.open("/firmware.bin");
-      if (firmware) {
-        // v6.81: Verify Magic Byte (0xE9) before starting
-        int firstByte = firmware.read();
-        if (firstByte != 0xE9) {
-          debugf1("[OTA] [ERR] CORRUPT! Magic byte is 0x%02X (Expected 0xE9). "
-                  "Aborting.\n",
-                  firstByte);
-          firmware.close();
-          SPIFFS.remove("/firmware.bin");
-          SPIFFS.remove("/firmware.ready");
-          // v6.56 C-2: was "return;", which left setup() before any task was
-          // created; loop() then never slept. The bad file is gone, so restart.
-          delay(200);
-          ESP.restart();
-        }
-        firmware.seek(0); // Reset to start for writeStream
-
-        debugln("Found!");
-        debugln("Try to update!");
-        esp_task_wdt_reset(); // WDT
-
-        Update.onProgress(progressCallBack);
-
-        Update.begin(firmware.size(), U_FLASH);
-        Update.writeStream(firmware);
-        if (Update.end()) {
-          debugln("Update finished!");
-          File firm = SPIFFS.open("/firmware.doc", FILE_WRITE);
-          if (firm) {
-            char unit_doc[32];
-            unit_doc_name(UNIT_VER, unit_doc, sizeof(unit_doc));   // v7.01: the form 6.64 and older read
-            firm.print(unit_doc);
-            firm.close();
-          }
-          diag_fw_just_updated = true;
-          delay(2000);
-        } else {
-          char err_buf[128];
-          strncpy(err_buf, Update.errorString(), sizeof(err_buf) - 1);
-          err_buf[sizeof(err_buf) - 1] = '\0';
-          debugf1("[OTA] Update FAILED in setup: %s\n", err_buf);
-
-          // Dump first 32 bytes and last 32 bytes for debugging
-          firmware.seek(0);
-          debug("[OTA DEBUG] First 32 bytes: ");
-          for (int i = 0; i < 32; i++)
-            debugf1("%02X ", firmware.read());
-          debugln();
-
-          int fsize = firmware.size();
-          firmware.seek(fsize > 32 ? fsize - 32 : 0);
-          debug("[OTA DEBUG] Last 32 bytes: ");
-          for (int i = 0; i < 32; i++)
-            debugf1("%02X ", firmware.read());
-          debugln();
-
-          Preferences p;
-          p.begin("ota-track", false);
-          int cnt = p.getInt("fail_cnt", 0) + 1;
-          p.putInt("fail_cnt", cnt);
-          p.putString("fail_res", err_buf);
-          p.end();
-        }
-
-        firmware.close();
-
-        // ONLY DELETE IF SUCCESSFUL OR CORRUPT MAGIC BYTE (handled earlier)
-        if (diag_fw_just_updated) {
-          if (SPIFFS.exists("/firmware.bin")) {
-            if (SPIFFS.remove("/firmware.bin")) {
-              debugln("Firmware removed succesfully!");
-            }
-          }
-          if (SPIFFS.exists("/firmware.ready")) {
-            SPIFFS.remove("/firmware.ready");
-          }
-        } else {
-          debugln(
-              "Firmware update failed, keeping /firmware.bin for analysis.");
-          if (SPIFFS.exists("/firmware.ready")) {
-            SPIFFS.remove("/firmware.ready");
-          }
-        }
-
-        delay(500); // TRG8-3.0.5g reduced from 2secs to 500ms
-        if (diag_fw_just_updated) keep_state_invalidate();   // v7.02: another image boots next
-        ESP.restart();
-      }
-    }
+  // v7.04: firmware is never installed from SPIFFS any more (OTA writes the spare app slot, ota_esp.ino;
+  // the SD card install is keypad only, sd_fw_update.ino). A /firmware.bin left by a very old build
+  // would be older than this one: installing it at boot was a downgrade. It is only deleted (space).
+  if (SPIFFS.exists("/firmware.bin") || SPIFFS.exists("/firmware.ready")) {
+    SPIFFS.remove("/firmware.bin");
+    SPIFFS.remove("/firmware.ready");
+    debugln("[BOOT] Old /firmware.bin in flash deleted (never installed from flash).");
   }
 
-  // RF Resolution Change Cleanup
-  if (rf_res_changed) {
-    debugln("Resolution changed. Cleaning up data files...");
-    // 1. Get current date from RTC
-    DateTime now = rtc.now();
-    int currentDay = now.day();
-    int currentMonth = now.month();
-    int currentYear = now.year();
-
-    // 2. Determine rf_close_date (same logic as scheduler)
-    int rf_day = currentDay, rf_month = currentMonth, rf_year = currentYear;
-    int sn = (now.hour() * 4 + now.minute() / 15 + 61) % 96;
-    if (sn <= 60) {
-      // Inline next_date logic
-      int daysInMonth[] = {0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-      if ((rf_year % 4 == 0 && rf_year % 100 != 0) || (rf_year % 400 == 0))
-        daysInMonth[2] = 29;
-      rf_day++;
-      if (rf_day > daysInMonth[rf_month]) {
-        rf_day = 1;
-        rf_month++;
-        if (rf_month > 12) {
-          rf_month = 1;
-          rf_year++;
-        }
-      }
-    }
-
-    // 3. Construct and Delete today's file
-    char today_file[50];
-    snprintf(today_file, sizeof(today_file), "/%s_%04d%02d%02d.txt",
-             station_name, rf_year, rf_month, rf_day);
-    if (SPIFFS.exists(today_file)) {
-      debug("Deleting present day file: ");
-      debugln(today_file);
-      SPIFFS.remove(today_file);
-    }
-
-    // 4. Delete unsent files
-    SPIFFS.remove("/unsent.txt");
-    SPIFFS.remove("/ftpunsent.txt");
-    SPIFFS.remove("/signature.txt");
-
-    // 5. Reset ULP counters and calibration state
-    SPIFFS.remove("/calib.txt");
-    calib_year = 0; calib_month = 0; calib_day = 0; calib_sts = 0;
-    calib_text[0] = '\0'; // Clear display string so LCD shows "PRESS SET" after reboot
-    rf_count.val = 0;
-    wind_count.val = 0;
-    // v5.57 Fix: Sync 32-bit accumulator anchors immediately after zeroing ULP
-    // counters, otherwise the next cycle delta = (new_raw - old_anchor) which
-    // can be a huge spurious number (treated as noise, but cleaner to prevent).
-    last_raw_rf_count = 0;
-    last_sched_rf_pulses_32 = total_rf_pulses_32;
-    day_cum_wipe(); // v7.02: resolution changed, today's file deleted: the day's total starts at 0
-    debugln("Cleanup complete. Starting fresh.");
-  }
   // If the same task caused a stack overflow 3+ consecutive times (persisted in RTC RAM),
   // skip recreating it this boot to break the reboot loop.
   // The counter resets to 0 on a POWERON_RESET (fresh power cycle).
-  bool skip_gprs_task      = (diag_crash_count >= 3 && strncmp(diag_crash_task_rtc, "gprsTask",      15) == 0);
-  bool skip_scheduler_task = (diag_crash_count >= 3 && strncmp(diag_crash_task_rtc, "schedulerTask", 15) == 0);
-  bool skip_rtc_task       = (diag_crash_count >= 3 && strncmp(diag_crash_task_rtc, "rtcReadTask",   15) == 0);
+  // v7.04: only tasks the unit can do without (display, sensors). The scheduler, GPRS and clock
+  // tasks are never skipped: without the scheduler no record was made and the unit never slept (the
+  // awake backstop then restarted it every 20 min, the count stayed, and it was skipped again: no
+  // data until a power cycle). For those the unit rests until the next slot instead and tries again
+  // (crash_loop_rest).
+  const bool essential_crash_loop =
+      diag_crash_count >= 3 && (strncmp(diag_crash_task_rtc, "gprsTask", 15) == 0 ||
+                                strncmp(diag_crash_task_rtc, "schedulerTask", 15) == 0 ||
+                                strncmp(diag_crash_task_rtc, "rtcReadTask", 15) == 0);
   bool skip_lcd_task       = (diag_crash_count >= 3 && strncmp(diag_crash_task_rtc, "lcdkeypadTask", 15) == 0);
   bool skip_temphum_task   = (diag_crash_count >= 3 && strncmp(diag_crash_task_rtc, "tempHumTask",   15) == 0);
   bool skip_ws_task        = (diag_crash_count >= 3 && strncmp(diag_crash_task_rtc, "windSpeedTask", 15) == 0);
   bool skip_wd_task        = (diag_crash_count >= 3 && strncmp(diag_crash_task_rtc, "windDirectio",  15) == 0); // truncated to 15 chars
 
   if (diag_crash_count >= 3) {
-    debugf("[BOOT] [WARN] CRASH LOOP GUARD: Task '%s' crashed %d times. Skipping task.\n",
-           diag_crash_task_rtc, diag_crash_count);
+    debugf("[BOOT] [WARN] CRASH LOOP GUARD: Task '%s' crashed %d times. %s\n", diag_crash_task_rtc,
+           diag_crash_count, essential_crash_loop ? "Resting until the next slot." : "Skipping task.");
   }
 
   // v7.95: CRITICAL RACE FIX — Initialize ULP and anchors BEFORE creating tasks.
@@ -1560,23 +1364,21 @@ void setup() {
             last_raw_wind_count, last_raw_rf_count, (unsigned)(uint16_t)(rf_count.val - last_raw_rf_count));
   }
 
-  xTaskCreatePinnedToCore(rtcRead, "rtcReadTask", 8192, NULL, 2, &rtcRead_h,
-                          1); // Core 1
-  if (!skip_scheduler_task) {
-    xTaskCreatePinnedToCore(scheduler, "schedulerTask", 14336, NULL, 2,
-                            &scheduler_h, 1);
-  } else {
-    scheduler_h = NULL;
-    debugln("[BOOT] schedulerTask SKIPPED (crash-loop guard).");
+  // v7.04: after the ULP program and the anchors (the rain count goes on while it rests)
+  if (essential_crash_loop) crash_loop_rest();
+
+  if (xTaskCreatePinnedToCore(rtcRead, "rtcReadTask", 8192, NULL, 2, &rtcRead_h, 1) != pdPASS) { // Core 1
+    debugln("[BOOT] [ERR] rtcReadTask not created (memory). Restarting.");
+    delay(1000);
+    ESP.restart();
   }
-  if (!skip_gprs_task) {
-    xTaskCreatePinnedToCore(gprs, "gprsTask", 16384, NULL, 2, &gprs_h,
-                            0); // Core 0
-  } else {
-    gprs_h = NULL;
-    debugln("[BOOT] gprsTask SKIPPED (crash-loop guard). Data-store-only mode.");
-    // Advance sync state so sleep logic doesn't wait for GPRS forever
-    sync_mode = eHttpStop;
+  // v7.04: the essential tasks are always started (the crash guard rests instead, crash_loop_rest);
+  // if one cannot be created (no memory) the unit restarts rather than run without it
+  if (xTaskCreatePinnedToCore(scheduler, "schedulerTask", 14336, NULL, 2, &scheduler_h, 1) != pdPASS ||
+      xTaskCreatePinnedToCore(gprs, "gprsTask", 16384, NULL, 2, &gprs_h, 0) != pdPASS) { // gprs: Core 0
+    debugln("[BOOT] [ERR] Essential task not created (memory). Restarting.");
+    delay(1000);
+    ESP.restart();
   }
 
   //    #if DEBUG == 1
@@ -1629,7 +1431,7 @@ void setup() {
   }
 #endif
 
-  if (wired == 1 && !skip_lcd_task) {
+  if (!skip_lcd_task) {
     if (lcdkeypad_h == NULL) {
       if (xTaskCreatePinnedToCore(lcdkeypad, "lcdkeypadTask", 6144, NULL, 3,
                                   &lcdkeypad_h, 0) != pdPASS) {
@@ -1640,7 +1442,7 @@ void setup() {
       digitalWrite(32, HIGH);
       delay(100);
     }
-  } else if (wired == 1) {
+  } else {
     lcdkeypad_h = NULL;
     debugln("[BOOT] lcdkeypadTask SKIPPED (crash-loop guard).");
   }
@@ -1673,36 +1475,8 @@ void setup() {
 }
 
 volatile bool sd_ota_lcd_active = false;
-static int last_lcd_percent = -1;
-
 // v7.01: the SD card firmware update is in sd_fw_update.ino (keypad SD FW UPDATE only)
-
-void progressCallBack(size_t currSize, size_t totalSize) {
-  debugf2("CALLBACK:  Update process at %d of %d bytes...\n", currSize,
-            totalSize);
-  if (sd_ota_lcd_active && totalSize > 0) {
-    int percent = (int)((currSize * 100) / totalSize);
-    if (percent != last_lcd_percent && percent % 5 == 0) {
-      last_lcd_percent = percent;
-#if USE_NUVOTON_UI == 1
-      char pBuf[17];
-      snprintf(pBuf, sizeof(pBuf), "PROGRESS: %3d%%  ", percent);
-      lcd.setCursor(0, 1);
-      lcd.print(pBuf);
-#else
-      if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-        char pBuf[17];
-        snprintf(pBuf, sizeof(pBuf), "PROGRESS: %3d%%  ", percent);
-        lcd.setCursor(0, 1);
-        lcd.print(pBuf);
-        xSemaphoreGive(i2cMutex);
-      }
-#endif
-    }
-  }
-  vTaskDelay(1 / portTICK_PERIOD_MS); // Yield CPU to FreeRTOS scheduler & keep system alive during long flash writes
-  esp_task_wdt_reset();
-}
+// v7.04: the SPIFFS install and its progress callback removed (firmware is never installed from flash)
 
 void initialize_hw() {
   set_sys_status("HW INIT");
@@ -2354,7 +2128,7 @@ void ULP_COUNTING(uint32_t us) {
 // AIO_iter3 : Restructuring for scheduler to have all calculation for cumrf
 // etc at the beginning.
 
-/* wired = 1 : Integrated system
+/* Integrated system
  * // SENSOR/PERIPHERAL
  * GPIO34 : RF - it if for rainfall monitoring even in deep sleep mode(ULP)
  * GPIO35 : WS - It is used for getting the WS count in deep sleep mode(ULP)
@@ -2385,6 +2159,38 @@ void ULP_COUNTING(uint32_t us) {
  * (temp,hum,avg_ws,wd)
  */
 
+// v7.04: the scheduler, GPRS or clock task overflowed its stack 3 times in a row. The unit sleeps
+// 15 min (deep sleep, ULP counting on, modem and LCD rail off) and starts again with the count at 0,
+// so a fault that a slot's own conditions bring on costs at most 3 restarts a slot (not a restart
+// loop, not a unit stopped for good). Called from setup() before any task exists.
+static void crash_loop_rest() {
+  diag_crash_count = 0;
+  digitalWrite(26, LOW); // modem power off (it was powered early in initialize_hw)
+  gpio_hold_en(GPIO_NUM_26);
+#if USE_NUVOTON_UI == 1
+  // as start_deep_sleep: TX and the display rail held low in the RTC domain (no back-feed)
+  Serial1.flush();
+  Serial1.end();
+  rtc_gpio_init(GPIO_NUM_4);
+  rtc_gpio_set_direction(GPIO_NUM_4, RTC_GPIO_MODE_OUTPUT_ONLY);
+  rtc_gpio_set_level(GPIO_NUM_4, 0);
+  rtc_gpio_hold_en(GPIO_NUM_4);
+  rtc_gpio_init(GPIO_NUM_32);
+  rtc_gpio_set_direction(GPIO_NUM_32, RTC_GPIO_MODE_OUTPUT_ONLY);
+  rtc_gpio_set_level(GPIO_NUM_32, 0);
+  rtc_gpio_hold_en(GPIO_NUM_32);
+#else
+  digitalWrite(32, LOW); // LCD rail off
+  gpio_hold_en(GPIO_NUM_32);
+#endif
+  gpio_deep_sleep_hold_en();
+  REG_SET_FIELD(RTC_CNTL_TIMER2_REG, RTC_CNTL_ULPCP_TOUCH_START_WAIT, 0x20); // as start_deep_sleep
+  esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
+  esp_sleep_enable_timer_wakeup(900ULL * uS_TO_S_FACTOR);
+  Serial.flush();
+  esp_deep_sleep_start();
+}
+
 // v5.59: Stack Overflow Hook to persistent RTC RAM
 extern "C" void vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskName) {
   if (pcTaskName) {
@@ -2400,6 +2206,8 @@ extern "C" void vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskNa
     strncpy(diag_crash_task, pcTaskName, 15);
     diag_crash_task[15] = '\0';
   }
-  vTaskDelay(100 / portTICK_PERIOD_MS);
-  ESP.restart();
+  // v7.04: this runs inside the scheduler's context switch: no vTaskDelay (not allowed there) and no
+  // ESP.restart (its shutdown handlers block). The system abort restarts it as a fault (PANIC), which
+  // the daily report (rst) and an OTA image on trial count as a crash.
+  esp_system_abort("stack overflow");
 }

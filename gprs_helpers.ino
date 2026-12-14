@@ -83,7 +83,8 @@ bool load_apn_config(const char* current_ccid, char *target_apn, size_t max_len)
 
   // [HR-H02] Restore Prefix Matching: Use strstr for legacy compatibility.
   // This ensures that cached ICCIDs with trailing spaces or different lengths still match.
-  if (strstr(current_ccid, ccid_buf) != NULL) {
+  // v7.04: an empty CCID or APN line matched every SIM (strstr of "" always succeeds)
+  if (strlen(ccid_buf) >= 10 && apn_buf[0] != '\0' && current_ccid && strstr(current_ccid, ccid_buf) != NULL) {
     // [HR-H01] Carrier Guard: check BEFORE writing to caller's buffer
     bool apn_carrier_mismatch = false;
     if (strstr(carrier, "BSNL") != NULL && (strstr(apn_buf, "airtel") != NULL || strstr(apn_buf, "jio") != NULL)) {
@@ -209,17 +210,20 @@ bool try_activate_apn(const char *apn) {
   char target_apn_quoted[64];
   snprintf(target_apn_quoted, sizeof(target_apn_quoted), "\"%s\"", apn);
 
-  // Always set active PDP context profile for CID 1 (Required by A7672S HTTP stack)
-  if (strcmp(apn, "jionet") == 0) {
-    snprintf(gprs_xmit_buf, sizeof(gprs_xmit_buf),
-             "AT+CGDCONT=1,\"IPV4V6\",\"%s\"", apn);
+  // CID 1 must hold this APN (the A7672S HTTP stack uses it).
+  // v7.04: written only when it does not already (the check above was read but never used: the
+  // profile, kept in the modem's flash, was rewritten in every slot, 96 times a day)
+  const char *proto = (strcmp(apn, "jionet") == 0) ? "IPV4V6" : "IP";
+  char have_cid1[96];
+  snprintf(have_cid1, sizeof(have_cid1), "+CGDCONT: 1,\"%s\",%s", proto, target_apn_quoted);
+  if (strstr(current_apn_resp, have_cid1) == NULL) {
+    snprintf(gprs_xmit_buf, sizeof(gprs_xmit_buf), "AT+CGDCONT=1,\"%s\",\"%s\"", proto, apn);
+    SerialSIT.println(gprs_xmit_buf);
+    waitForResponse("OK", 3000);
+    vTaskDelay(800 / portTICK_PERIOD_MS); // 800ms breather for modem to apply CGDCONT profile before activation
   } else {
-    snprintf(gprs_xmit_buf, sizeof(gprs_xmit_buf), "AT+CGDCONT=1,\"IP\",\"%s\"",
-             apn);
+    debugln("[APN] CID 1 already holds this APN: profile not rewritten.");
   }
-  SerialSIT.println(gprs_xmit_buf);
-  waitForResponse("OK", 3000);
-  vTaskDelay(800 / portTICK_PERIOD_MS); // 800ms breather for modem to apply CGDCONT profile before activation
 
   flushSerialSIT(); // v5.79: Clear any "PB DONE" boot noise before command
   
@@ -434,16 +438,21 @@ bearer_recovery: // Label used for ghost-session fallthrough
 
   // v7.11: Wait for SIM Readiness after Radio Refresh
   debugln("AG Recovery: Waiting for SIM (CPIN) stability...");
+  // v7.04: AT+CPIN? (was "AT", which never answers READY: 15 s lost every time)
   for (int i = 0; i < 5; i++) {
-    SerialSIT.println("AT");
+    SerialSIT.println("AT+CPIN?");
     if (waitForResponse("READY", 2000))
       break;
     vTaskDelay(1000 / portTICK_PERIOD_MS);
+    esp_task_wdt_reset();
   }
 
   // Wait for re-registration after radio refresh
+  // v7.04: AT+CREG? is now sent: nothing was asked, so registration was never seen, 40 s were lost
+  // and the last activation below never ran
   debugln("AG Recovery: Waiting for re-registration after refresh...");
   for (int r = 0; r < 10; r++) {
+    SerialSIT.println("AT+CREG?");
     if (waitForResponse("OK", 2000)) {
       const char* creg = modem_response_buf;
       if (strstr(creg, ",1") != NULL || strstr(creg, ",5") != NULL) {
@@ -478,21 +487,6 @@ void flushSerialSIT() {
     if ((++drained & 0x1F) == 0) {   // Yield every 32 bytes to service scheduler & feed Interrupt WDT
       vTaskDelay(1 / portTICK_PERIOD_MS);
     }
-  }
-}
-
-void drainUntilQuiet(unsigned long maxWaitMs) {
-  unsigned long start = millis();
-  unsigned long lastByteSeen = millis();
-  while (millis() - start < maxWaitMs) {
-    if (SerialSIT.available()) {
-      SerialSIT.read();
-      lastByteSeen = millis();
-    } else if (millis() - lastByteSeen > 300) {
-      return; // 300ms of genuine silence — actually done, not just unlucky timing
-    }
-    esp_task_wdt_reset();
-    vTaskDelay(1 / portTICK_PERIOD_MS);
   }
 }
 
@@ -925,23 +919,18 @@ skip_full_init:
     }
   }
 }
-int parseHttpDate(const char *dateStr, struct tm *tm) {
-  // Parse date string in format "Sun, 06 Nov 1994 08:49:37 GMT"
-  // Use strptime to parse the date string to tm struct
-  //            strptime(date_str, "%a, %d %b %Y %H:%M:%S %Z", &timeinfo);
-
-  if (strptime(dateStr, "%a, %d %b %Y %H:%M:%S GMT", tm) == NULL) {
-    return -1; // Failed to parse date
-  }
-  // Adjust for tm structure values (e.g., year since 1900)
-  tm->tm_isdst = -1; // Not considering daylight saving time
-  return 0;
-}
-void graceful_modem_shutdown() {
+// v7.04: returns false, modem left as it is, when another task holds the modem: cutting its power then
+// would cut that task's send in the middle (it used to skip AT+CPOWD and cut the power anyway). The
+// caller (start_deep_sleep) then calls the sleep off. The lock is held through the power cut.
+bool graceful_modem_shutdown() {
   if (!gprs_started && gprs_mode == eGprsInitial) {
     debugln("[GPRS] Modem never started. Cutting power directly.");
     digitalWrite(26, LOW);
-    return;   // ← early-exit for "never started" case only
+    return true;   // ← early-exit for "never started" case only
+  }
+  if (xSemaphoreTake(modemMutex, pdMS_TO_TICKS(5000)) != pdTRUE) {
+    debugln("[GPRS] [WARN] modemMutex held by a running task: modem left on, sleep called off.");
+    return false;
   }
 
   // All normal shutdown logic runs here (modem WAS started)
@@ -952,17 +941,12 @@ void graceful_modem_shutdown() {
 
   if (!session_unstable) {
     debugln("[GPRS] Session clean. Attempting graceful shutdown...");
-    if (xSemaphoreTake(modemMutex, pdMS_TO_TICKS(5000)) == pdTRUE) {
-      SerialSIT.println("AT");
-      if (waitForResponse("OK", 500)) {
-        debugln("[GPRS] Modem alive. Closing network session gracefully...");
-        SerialSIT.println("AT+CPOWD=1"); // Normal Power Down
-        waitForResponse("NORMAL POWER DOWN", 8000); // Extended timeout for graceful detach
-        vTaskDelay(500 / portTICK_PERIOD_MS);
-      }
-      xSemaphoreGive(modemMutex);
-    } else {
-      debugln("[GPRS] [WARN] modemMutex locked by running task. Skipping AT+CPOWD.");
+    SerialSIT.println("AT");
+    if (waitForResponse("OK", 500)) {
+      debugln("[GPRS] Modem alive. Closing network session gracefully...");
+      SerialSIT.println("AT+CPOWD=1"); // Normal Power Down
+      waitForResponse("NORMAL POWER DOWN", 8000); // Extended timeout for graceful detach
+      vTaskDelay(500 / portTICK_PERIOD_MS);
     }
   } else {
     debugln("[GPRS] [WARN] Session was unstable (reg fails). Hard Hardware "
@@ -988,9 +972,11 @@ void graceful_modem_shutdown() {
   gprs_started = false;
   gprs_mode = eGprsSleepMode; // Prevent Ghost Restart during sleep entry
   portEXIT_CRITICAL(&syncMux);
+  xSemaphoreGive(modemMutex); // v7.04: held from the top through the power cut
   if (!__atomic_load_n(&sleep_sequence_active, __ATOMIC_ACQUIRE)) {
     set_sys_status("IDLE");
   }
+  return true;
 }
 
 // REQUIRES: modemMutex held by caller (Not thread-safe due to static buffer)
@@ -1071,6 +1057,12 @@ bool waitForResponseNoFlush(const char *expected, unsigned long timeout) {
     if (expected != NULL && strstr(modem_response_buf, expected) != NULL) {
       return true;
     }
+    // v7.04: buffer full and the expected text not in it: it can no longer arrive in the buffer, so
+    // waiting longer only wastes time (the SMS list of a full SIM used to wait the whole 6 s). The
+    // caller sees the full buffer (strlen 2047) and drains the rest itself.
+    if (buf_idx >= 2047) {
+      break;
+    }
     if (expected != NULL && strcmp(expected, "+IPD") == 0 &&
         (strstr(modem_response_buf, "+IPD") != NULL ||
          strstr(modem_response_buf, "HTTP/1.") != NULL)) {
@@ -1131,12 +1123,6 @@ void convert_gmt_to_ist(struct tm *gmt_time) {
   // TIER 2 LIVE RACES: DST Time-Shift Corruption guard
   gmt_time->tm_isdst = 0; // India does not observe DST; force 0 to prevent uninitialized memory offset
   mktime(gmt_time);
-}
-
-// v6.67: Implementation of send_at_cmd
-void send_at_cmd(char *cmd, char *check, char *spl) {
-  SerialSIT.println(cmd);
-  waitForResponse(check, 2000);
 }
 
 /*

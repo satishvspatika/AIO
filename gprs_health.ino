@@ -341,11 +341,22 @@ void get_registration() {
     // v5.60 SURE-SHOT REGISTRATION:
     SerialSIT.println("AT+CFUN=1"); // Full functionality
     waitForResponse("OK", 1000);
-    SerialSIT.println("AT+CGDCONT=8,\"IP\",\"\""); // Kill CID 8 side-channel
-    waitForResponse("OK", 1000);
-    SerialSIT.println("AT+CGDCONT=9,\"IP\",\"\""); // Kill CID 9 side-channel
-                                                   // (Claude Recommendation)
-    waitForResponse("OK", 1000);
+    // Kill the CID 8 / CID 9 side-channels. v7.04: only when one holds an APN (they were written in
+    // every slot: the profiles are kept in the modem's flash)
+    {
+      SerialSIT.println("AT+CGDCONT?");
+      waitForResponse("OK", 2000);
+      const bool cid8 = strstr(modem_response_buf, "+CGDCONT: 8,") && !strstr(modem_response_buf, "+CGDCONT: 8,\"IP\",\"\"");
+      const bool cid9 = strstr(modem_response_buf, "+CGDCONT: 9,") && !strstr(modem_response_buf, "+CGDCONT: 9,\"IP\",\"\"");
+      if (cid8) {
+        SerialSIT.println("AT+CGDCONT=8,\"IP\",\"\"");
+        waitForResponse("OK", 1000);
+      }
+      if (cid9) {
+        SerialSIT.println("AT+CGDCONT=9,\"IP\",\"\"");
+        waitForResponse("OK", 1000);
+      }
+    }
 
     // v5.70 Hardened: [N-12] Read-Before-Write guard to prevent Modem Flash
     // Wear
@@ -536,9 +547,15 @@ void get_registration() {
           SerialSIT.println("AT+CFUN=0");
           esp_task_wdt_reset();
           waitForResponse("OK", 5000);
-          SerialSIT.println(
-              "AT+CRSM=214,28539,0,0,12,\"FFFFFFFFFFFFFFFFFFFFFFFF\"");
-          waitForResponse("OK", 2000);
+          // v7.04: once a day at most. It writes the SIM's forbidden-network list; a unit out of coverage
+          // did it every slot (up to 96 SIM writes a day, which wear the SIM's own flash)
+          static RTC_DATA_ATTR int fplmn_clear_day = -1;
+          if (fplmn_clear_day != current_day) {
+            fplmn_clear_day = current_day;
+            SerialSIT.println(
+                "AT+CRSM=214,28539,0,0,12,\"FFFFFFFFFFFFFFFFFFFFFFFF\"");
+            waitForResponse("OK", 2000);
+          }
         }
         SerialSIT.println("AT+CFUN=1");
         esp_task_wdt_reset();
@@ -933,15 +950,9 @@ void prepare_and_send_status(char *gsm_no, bool alreadyLocked) {
   snprintf(battery, sizeof(battery), "%04.1f", li_bat_val);
   bat_val = li_bat_val; // bat_val is given for storage in spiffs
 
-  // Brownout Safeguard: a low GPRS battery would collapse under the 2 A transmit burst.
-  // v7.03: 3.4 V like Survival Mode (was 3.35 V), and only a believed reading (gprs_bat_below)
-  if (gprs_bat_low_for_sms()) { // v7.03
-    debugf("[SMS] Battery too low for SMS transmit (%.2fV < 3.4V): not sent.\n", li_bat_val);
-    strcpy(ui_data[FLD_SEND_STATUS].bottomRow, "LOW BATT (<3.4V)");
-    show_now = 1;
-    if (!alreadyLocked) xSemaphoreGive(modemMutex);
-    return;
-  }
+  // v7.04: no battery check (was: refused below 3.4 V on a unit marked "divider fitted"). Some units
+  // have nothing on the battery pin, and a floating pin can earn that mark; the status SMS was then
+  // refused for good. The modem is on already; on a really weak battery the SMS just fails.
 
   if (STATION_TYPE[0] == '\0') {
 #if SYSTEM == 0
@@ -1101,15 +1112,8 @@ void get_lat_long_date_time(char *gsm_no, bool alreadyLocked) {
   char gprs_xmit_buf[300];
   msg_sent = 0;
 
-  // v7.03: the same battery check as the status SMS (there was none here)
+  // v7.04: no battery check (as the status SMS)
   li_bat_val = get_calibrated_battery_voltage();
-  if (gprs_bat_low_for_sms()) { // v7.03
-    debugf("[GPS] Battery too low for SMS transmit (%.2fV < 3.4V): not sent.\n", li_bat_val);
-    strcpy(ui_data[FLD_SEND_GPS].bottomRow, "LOW BATT (<3.4V)");
-    show_now = 1;
-    if (!alreadyLocked) xSemaphoreGive(modemMutex);
-    return;
-  }
 
   // Ensure modem bearer context (CGACT 1,1) is active before requesting location via CLBS
   verify_bearer_or_recover();
@@ -1240,22 +1244,12 @@ void set_station_id(const char* new_id, bool wipe) {
     if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(10000)) == pdTRUE) {
         if (wipe) {
             day_cum_wipe(); // v7.02: records wiped with the ID change: the day's total starts at 0
-            SPIFFS.remove("/unsent.txt");
-            SPIFFS.remove("/unsent_pointer.txt");
-            File root = SPIFFS.open("/");
-            File file = root.openNextFile();
-            while (file) {
-                char n[64];
-                snprintf(n, sizeof(n), "%s%s", file.name()[0] == '/' ? "" : "/", file.name());
-                file.close();
-                const size_t len = strlen(n);
-                if (len > 4 && strcmp(n + len - 4, ".txt") == 0 && strcmp(n, "/station.txt") != 0 &&
-                    strcmp(n, "/rf_fw.txt") != 0 && strcmp(n, "/rf_res.txt") != 0) {
-                    SPIFFS.remove(n);
-                }
-                file = root.openNextFile();
-            }
-            root.close();
+            backlog_wipe_locked(); // v7.04
+            // The old station's .txt files (v7.04: collect, then delete: all of them)
+            spiffs_wipe_locked([](const char *p) {
+              const size_t L = strlen(p);
+              return spiffs_keep_identity(p) || L < 4 || strcmp(p + L - 4, ".txt") != 0;
+            });
         }
         File f1 = SPIFFS.open("/station.txt", FILE_WRITE);
         if (f1) { f1.print(clean_id); f1.close(); }

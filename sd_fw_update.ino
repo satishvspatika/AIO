@@ -15,8 +15,8 @@
  * installed a card (and then got other firmware by OTA) ignored that card for good. Nothing on the card is
  * remembered now: the unit installs exactly what the operator confirms.
  *
- * The install refuses within SD_FW_MIN_SECONDS_TO_SLOT of the next 15-minute slot, during an OTA download,
- * and on a low battery. While it runs, ota_writing_active keeps the unit awake and holds the scheduler, and
+ * The install refuses within SD_FW_MIN_SECONDS_TO_SLOT of the next 15-minute slot and during an OTA download
+ * (v7.04: no battery check). While it runs, ota_writing_active keeps the unit awake and holds the scheduler, and
  * sd_fw_installing keeps an OTA download out of the spare slot. The old firmware stays in its slot and keeps
  * booting until Update.end() has checked the new image and switched to it.
  */
@@ -25,7 +25,6 @@
 #include "esp_ota_ops.h"
 
 #define SD_FW_MIN_SECONDS_TO_SLOT 180   // as the LPC FW_MIN_SECONDS_TO_SLOT
-#define SD_FW_MIN_BATTERY_V 3.5f
 
 volatile bool sd_fw_installing = false;
 
@@ -239,12 +238,9 @@ static void sd_fw_install() {
     sd_fw_rows("SLOT DUE SOON", "TRY IN 5 MIN");
     return;
   }
-  // v7.03: only on a unit known to have a divider (a missing divider must not block the engineer;
-  // the install does not use the modem and the ESP32 has its own battery)
-  if (gprs_bat_low_known(SD_FW_MIN_BATTERY_V)) {
-    sd_fw_rows("SD FW REFUSED:", "BATTERY LOW");
-    return;
-  }
+  // v7.04: no battery check (was: refused below 3.5 V on a unit marked "divider fitted"). The install
+  // does not use the modem or the GPRS battery, the ESP32 has its own battery, and some units have
+  // nothing on the battery pin.
   // Claims the spare app slot (ota_esp.ino): refused while an OTA check, download or install runs, and
   // no OTA step starts until it is released (sd_fw_installing = false)
   if (!spare_claim_for_sd()) {
@@ -279,6 +275,11 @@ static void sd_fw_install() {
     debugln("[SD FW] Installed. Restarting.");
     sd_fw_lcd("SD FW SUCCESS!", "REBOOTING...");
     delay(2000);
+    // v7.04: no file write in flight when it restarts (as ota_install): a backlog pointer or day-file
+    // write by another task could otherwise be cut half done
+    if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(10000)) == pdTRUE) {
+      vTaskDelay(200 / portTICK_PERIOD_MS);
+    }
     keep_state_invalidate();   // v7.02: the new image re-anchors (an older one would not keep the words)
     ESP.restart();
   }

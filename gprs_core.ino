@@ -3,7 +3,15 @@
 int active_cid = 1;      // Default to 1
 bool http_ready = false; // v5.42: Track if HTTPINIT succeeded for this cycle
 
-// Helper to clear UART buffer to prevent stale data contamination between tasks
+// v7.04: a keypad job (status SMS, GPS) ends by setting sync_mode, but never over a slot send the
+// scheduler asked for meanwhile (eHttpBegin): it waits at most 150 s for the job, then asks; the job's
+// end used to overwrite that request and the cycle closed with the record neither sent nor queued.
+static inline void manual_mode_set(int m) {
+  portENTER_CRITICAL(&syncMux);
+  if (sync_mode != eHttpBegin) sync_mode = m;
+  portEXIT_CRITICAL(&syncMux);
+}
+
 void gprs(void *pvParameters) {
   esp_task_wdt_add(NULL);
   static int target_fld = FLD_SEND_STATUS; // v5.50: Moved to top for sequential queue scope
@@ -37,11 +45,15 @@ void gprs(void *pvParameters) {
         mode_snap == eHttpStop || mode_snap == eExceptionHandled) {
       if (pending_manual_status || pending_manual_gps) {
         portENTER_CRITICAL(&syncMux);
-        if (pending_manual_status) {
-          send_status = 1;
-          sync_mode = eSMSStart;
+        // v7.04: only if still idle (the scheduler may have asked for the slot's send since the snapshot)
+        const int m_now = sync_mode;
+        if (m_now == eSyncModeInitial || m_now == eSMSStop || m_now == eHttpStop || m_now == eExceptionHandled) {
+          if (pending_manual_status) {
+            send_status = 1;
+            sync_mode = eSMSStart;
+          }
+          else if (pending_manual_gps) sync_mode = eGPSStart;
         }
-        else if (pending_manual_gps) sync_mode = eGPSStart;
         mode_snap = sync_mode; // Update local snap to trigger the handler below
         portEXIT_CRITICAL(&syncMux);
       }
@@ -58,7 +70,13 @@ void gprs(void *pvParameters) {
         // Clear the queued pending flag once lock is successfully acquired
         if (mode_snap == eSMSStart) pending_manual_status = false;
         else if (mode_snap == eGPSStart) pending_manual_gps = false;
-        
+        // v7.04: a key request gets a fresh modem try too (a store-only or shut-down modem used to
+        // answer NETWORK ERROR at once, until the unit slept)
+        portENTER_CRITICAL(&syncMux);
+        if (gprs_mode == eGprsSignalForStoringOnly || gprs_mode == eGprsSleepMode) {
+          gprs_mode = eGprsInitial;
+        }
+        portEXIT_CRITICAL(&syncMux);
         if (gprs_mode == eGprsInitial) {
           debugln("[GPRS] Manual Trigger: Initiating Power On...");
           strcpy(ui_data[target_fld].bottomRow, "GPRS POWER ON...");
@@ -85,9 +103,7 @@ void gprs(void *pvParameters) {
             show_now = 1;
             xSemaphoreGive(i2cMutex);
           }
-            portENTER_CRITICAL(&syncMux);
-            sync_mode = eSMSStop;
-            portEXIT_CRITICAL(&syncMux);
+            manual_mode_set(eSMSStop); // v7.04
             continue; 
           }
         }
@@ -113,9 +129,8 @@ void gprs(void *pvParameters) {
           prepare_and_send_status(universalNumber, true);
           const bool sms_ok = msg_sent;
 
-          // v6.64: and the office page (ota_esp.ino), with the modem still held. Not when the SMS was
-          // refused for a low battery (< 3.4 V, brownout risk, v7.03): its LOW BATT message stays on screen.
-          if (!gprs_bat_low_for_sms()) {
+          // v6.64: and the office page (ota_esp.ino), with the modem still held (v7.04: no battery check)
+          {
             if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
               strcpy(ui_data[target_fld].bottomRow, "OFFICE CHECK... ");
               show_now = 1;
@@ -139,11 +154,7 @@ void gprs(void *pvParameters) {
             xSemaphoreGive(i2cMutex);
           }
 
-          if (mode_snap == eSMSStart) {
-            portENTER_CRITICAL(&syncMux);
-            sync_mode = eSMSStop;
-            portEXIT_CRITICAL(&syncMux);
-          }
+          manual_mode_set(eSMSStop); // v7.04
         } else if (mode_snap == eGPSStart) {
           debugln("[GPRS] Keypad Triggered GPS Send");
           if (signal_strength <= -110) {
@@ -162,8 +173,6 @@ void gprs(void *pvParameters) {
 
           if (msg_sent) {
             snprintf(ui_data[target_fld].bottomRow, 17, "%0.3f,%0.3f", lati, longi);
-          } else if (gprs_bat_low_for_sms()) {
-            strcpy(ui_data[target_fld].bottomRow, "LOW BATT (<3.4V)"); // v7.03: refused, not failed
           } else {
             strcpy(ui_data[target_fld].bottomRow, "SMS SEND FAILED ");
           }
@@ -172,11 +181,7 @@ void gprs(void *pvParameters) {
           strcpy(ui_data[target_fld].bottomRow, "YES ?           ");
           show_now = 1;
 
-          if (mode_snap == eGPSStart) {
-            portENTER_CRITICAL(&syncMux);
-            sync_mode = eSMSStop;
-            portEXIT_CRITICAL(&syncMux);
-          }
+          manual_mode_set(eSMSStop); // v7.04
         } else if (mode_snap == eStartupGPS) {
           debugln("[GPRS] Startup/Station Change Triggered GPS fix");
           if (signal_strength == 0) {
@@ -222,7 +227,7 @@ void gprs(void *pvParameters) {
         }
         
         portENTER_CRITICAL(&syncMux);
-        sync_mode = eSMSStop; // Reset state to unlock UI
+        if (sync_mode != eHttpBegin) sync_mode = eSMSStop; // Reset state to unlock UI (v7.04: not over a slot send)
         health_in_progress = false; // [H-03] Reset health_in_progress on mutex timeout to allow deep sleep
         portEXIT_CRITICAL(&syncMux);
       } // Close xSemaphoreTake(modemMutex)
@@ -278,11 +283,14 @@ void gprs(void *pvParameters) {
 
       portENTER_CRITICAL(&syncMux);
       // v5.81 Hardened: If this was a pure manual trigger (not piggybacked on scheduler HTTP), allow instant sleep!
-      if (__atomic_load_n(&httpInitiated, __ATOMIC_ACQUIRE) == false) {
-        sync_mode = eHttpStop;
-        gprs_started = false;
-      } else {
-        sync_mode = eSMSStop;
+      // v7.04: a slot send asked for meanwhile (eHttpBegin) is left for the code below
+      if (sync_mode != eHttpBegin) {
+        if (__atomic_load_n(&httpInitiated, __ATOMIC_ACQUIRE) == false) {
+          sync_mode = eHttpStop;
+          gprs_started = false;
+        } else {
+          sync_mode = eSMSStop;
+        }
       }
       portEXIT_CRITICAL(&syncMux);
     } // Close manual trigger block (Line 35)
@@ -290,6 +298,26 @@ void gprs(void *pvParameters) {
     if (!rtcReady) {
       vTaskDelay(5000 / portTICK_PERIOD_MS);
       continue;
+    }
+    // v7.04: each slot gets a fresh modem attempt. While the unit stays awake across slots (keypad or
+    // WiFi in use), a slot that ended store-only (no SIM, no registration, no APN) or with the modem shut
+    // down for a sleep that was then called off kept that state, and every later slot only stored its
+    // record. Done here, by the task that owns the modem, once per slot send (eHttpBegin), never while
+    // start_gprs is running. If the new try fails too, the code below stores the record as before.
+    {
+      static bool fresh_try_done = false;
+      portENTER_CRITICAL(&syncMux);
+      const bool begin_now = (sync_mode == eHttpBegin);
+      if (!begin_now) {
+        fresh_try_done = false;
+      } else if (!fresh_try_done) {
+        fresh_try_done = true;
+        if (gprs_mode == eGprsSignalForStoringOnly || gprs_mode == eGprsSleepMode) {
+          gprs_mode = eGprsInitial;
+          gprs_started = false;
+        }
+      }
+      portEXIT_CRITICAL(&syncMux);
     }
     if (gprs_mode == eGprsInitial) {
       vTaskDelay(100 / portTICK_PERIOD_MS);
@@ -347,7 +375,9 @@ void gprs(void *pvParameters) {
             if (primary_data_delivered) {
               debugln("[HTTP] Primary Server Upload: SUCCESS (200 OK)");
             } else {
-              debugln("[HTTP] Primary Server Upload: FAILED (Data stored to Backlog)");
+              // v7.04: 0 = not delivered (queued for the backlog), 2 = no record to send this slot
+              debugln(success_count == 2 ? "[HTTP] Primary Server Upload: no record to send this slot"
+                                         : "[HTTP] Primary Server Upload: FAILED (record queued for the backlog)");
             }
           } else {
             debugln("[SCHED] Skipping Duplicate/Fresh Upload. Checking Backlog...");
@@ -366,8 +396,23 @@ void gprs(void *pvParameters) {
         } else if (gprs_mode == eGprsSignalForStoringOnly) {
           if (skip_primary_http) {
             debugln("[GPRS] Signal too weak, but data already queued cleanly by scheduler skip.");
+            // v7.04: the slot is handled: say so (the cycle below now ends only once eHttpBegin is gone)
+            portENTER_CRITICAL(&syncMux);
+            sync_mode = eHttpStop;
+            portEXIT_CRITICAL(&syncMux);
           } else {
             debugln("[GPRS] Signal too weak for HTTP/FTP. Storing data to backlog.");
+            store_current_unsent_data();
+          }
+        } else if (gprs_mode != eGprsInitial) {
+          // v7.04: any other modem state (eGprsSleepMode: modem off): no send possible, the record
+          // goes to the backlog and the slot ends (eGprsInitial: start_gprs is retried above)
+          debugf("[GPRS] Modem state %d: storing the record to the backlog.\n", (int)gprs_mode);
+          if (skip_primary_http) {
+            portENTER_CRITICAL(&syncMux);
+            sync_mode = eHttpStop;
+            portEXIT_CRITICAL(&syncMux);
+          } else {
             store_current_unsent_data();
           }
         }
@@ -385,33 +430,8 @@ void gprs(void *pvParameters) {
       }
 
       // Perform deletion (Matches LCD Factory Reset logic)
-      SPIFFS.remove("/unsent.txt");
-      SPIFFS.remove("/ftpunsent.txt");
-      SPIFFS.remove("/unsent_pointer.txt");
-
-      File root = SPIFFS.open("/");
-      File file = root.openNextFile();
-      while (file) {
-        char fullPath[64];
-        const char* n = file.name();
-        if (n[0] == '/') strncpy(fullPath, n, sizeof(fullPath) - 1);
-        else snprintf(fullPath, sizeof(fullPath), "/%s", n);
-        fullPath[sizeof(fullPath) - 1] = '\0';
-
-        // List of files to PRESERVE (Only basic station info)
-        if (strcmp(fullPath, "/station.doc") == 0 || strcmp(fullPath, "/station.txt") == 0 ||
-            strcmp(fullPath, "/rf_fw.txt") == 0 || strcmp(fullPath, "/rf_res.txt") == 0) {
-          debug("Preserving: ");
-          debugln(fullPath);
-        } else {
-          debug("Deleting: ");
-          debugln(fullPath);
-          SPIFFS.remove(fullPath);
-        }
-        file.close();
-        file = root.openNextFile();
-      }
-      root.close();
+      backlog_wipe_locked(); // v7.04
+      spiffs_wipe_locked(spiffs_keep_identity); // v7.04: collect, then delete (all of it)
 
       reset_all_diagnostics(); // Reset all RTC RAM diagnostic counters
 
@@ -421,7 +441,17 @@ void gprs(void *pvParameters) {
     }
 
     // v7.90: Final Cycle Reset: after the slot's commands, before loopTask lets the unit sleep
-    if (httpInitiated) {
+    // v7.04: not while the slot's send is still waiting (eHttpBegin). The scheduler can set it after
+    // this task read sync_mode above, and when the modem could not be taken (start_gprs not run) it
+    // is not handled above either: the cycle used to end here with the record neither sent nor
+    // queued. It is handled on the next pass of this loop.
+    // httpInitiated is read first: the scheduler sets eHttpBegin before it, so a set flag seen here
+    // means eHttpBegin (or what came after it) is seen below.
+    const bool cycle_open = __atomic_load_n(&httpInitiated, __ATOMIC_ACQUIRE);
+    portENTER_CRITICAL(&syncMux);
+    const bool send_waiting = (sync_mode == eHttpBegin);
+    portEXIT_CRITICAL(&syncMux);
+    if (cycle_open && !send_waiting) {
       debugln("[GPRS] Cycle fully complete (including Commands).");
       
       // v5.50: Sequential Handling — Check if a manual LCD command was queued
