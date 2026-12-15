@@ -1337,21 +1337,26 @@ void scheduler(void *pvParameters) {
         // v5.68 FIX: Actually prune old files instead of permanently aborting.
         // We raised the threshold to 4096 bytes to guarantee a gap-fill burst
         // can fit safely.
+        // v7.04: keep 10 % free (at least 64 KB), was 4 KB: a day's gap fill alone is up to ~6 KB, and
+        // SPIFFS slows down when nearly full. The oldest day file goes (never the current one); the SD
+        // card keeps its own copy. Each removal walks every file under the file lock, so at most 2 a slot
+        // (10 when under 16 KB free): a unit already full catches up over a few hours.
         int prune_attempts = 0;
-        while (((SPIFFS.totalBytes() - SPIFFS.usedBytes()) < 4096) &&
-               (prune_attempts < 10)) {
+        const size_t spiffs_keep_free = max((size_t)65536, (size_t)(SPIFFS.totalBytes() / 10));
+        const int prune_max = (SPIFFS.usedBytes() + 16384 > SPIFFS.totalBytes()) ? 10 : 2;
+        while ((SPIFFS.usedBytes() + spiffs_keep_free > SPIFFS.totalBytes()) &&
+               (prune_attempts < prune_max)) {
           debugln("[SCHED] CRITICAL: SPIFFS nearly full. Analyzing filesystem "
                   "to prune oldest log...");
 
           File root = SPIFFS.open("/");
           File f = root.openNextFile();
           String oldest_file = "";
+          int walked = 0;
 
           while (f) {
             esp_task_wdt_reset();
-            vTaskDelay(
-                10 /
-                portTICK_PERIOD_MS); // v5.70: Yield during FS walk (H-01 fix)
+            if ((++walked & 15) == 0) vTaskDelay(1); // v5.70 yield during the walk; v7.04 every 16 files (was 10 ms each)
             String fName = f.name();
             if (!fName.startsWith("/")) fName = "/" + fName; // v7.04: name() has no '/' in core 3.x
             // Identify daily log files: e.g. TWS1931_20260324.txt
@@ -1371,6 +1376,8 @@ void scheduler(void *pvParameters) {
             debugf1("[SPIFFS] Rotating out oldest log to recover space: %s\n",
                     oldest_file.c_str());
             SPIFFS.remove(oldest_file);
+          } else if (SPIFFS.usedBytes() + 4096 <= SPIFFS.totalBytes()) {
+            break;   // v7.04: no old day file left, but there is still room for this slot: write it
           } else {
             debugln("[SPIFFS] FATAL: Could not locate old logs. System files "
                     "dominating storage. Aborting write.");

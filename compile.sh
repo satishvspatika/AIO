@@ -29,6 +29,10 @@ case "$FLASH_SIZE" in
 esac
 
 echo "--- Using partition file: $PARTITION_FILE ---"
+# v7.04: the size limit is this table's app slot (was the 8 MB one for every size, so a 4 MB build
+# too big for its 1.25 MB slot still "succeeded")
+APP_SLOT=$(( $(awk -F, '$1 ~ /^app0/ {gsub(/ /,"",$5); print $5}' "$PARTITION_FILE") ))
+echo "--- App slot: $APP_SLOT bytes ---"
 
 # Get firmware version from user_config.h
 FW_VER=$(grep '#define FIRMWARE_VERSION' user_config.h | sed 's/.*"\(.*\)".*/\1/')
@@ -51,7 +55,7 @@ fi
     --fqbn "$FQBN" \
     --build-property "build.partitions=custom" \
     --build-property "build.custom_partitions=$(pwd)/$PARTITION_FILE" \
-    --build-property "upload.maximum_size=1769472" \
+    --build-property "upload.maximum_size=$APP_SLOT" \
     --output-dir "$BUILD_PATH" \
     --clean \
     .

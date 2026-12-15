@@ -1636,8 +1636,12 @@ void initialize_hw() {
     }
 
     // v5.85: [Emergency Purge] - Clear orphan KWD files if they pile up at boot (Crash Recovery)
+    // v7.04: not on a wake from deep sleep (96 a day). The walk opens every file, and its time grows
+    // with the day files kept (hundreds after a year); what it clears is left by a crash or by an old
+    // build, so a power-on or restart is enough.
     int kwd_count = 0;
-    File rootDir = SPIFFS.open("/");
+    File rootDir;
+    if (rr != DEEPSLEEP_RESET) rootDir = SPIFFS.open("/");
     if (rootDir) {
         File f = rootDir.openNextFile();
         while(f) {
