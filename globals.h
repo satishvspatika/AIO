@@ -385,6 +385,14 @@ extern volatile bool health_in_progress;
 extern volatile bool primary_data_delivered;
 extern volatile RTC_DATA_ATTR bool skip_primary_http;
 extern volatile bool sleep_sequence_active;    // v5.77: Sleep Gate signal
+void deep_rest(uint32_t seconds);              // v7.06 (AIO9_5.0.ino)
+void fault_guard_clear();                      // v7.06
+void fault_guard_asked();                      // v7.06
+bool fault_guard_was_asked();                  // v7.06
+void live_mark_set(uint32_t day, int slot);    // v7.06: the slot's record is written but not yet sent or queued
+void live_mark_clear(int slot);
+void live_mark_recover(uint32_t day, int slot);
+void modem_cache_clear();                      // v7.06 (gprs_helpers.ino)
 extern volatile uint32_t key_press_ms;          // v7.04: last real key press (keypad task)
 extern volatile bool lcd_reassert;             // v7.04: redraw the screen after a cancelled sleep
 extern RTC_DATA_ATTR int rtc_daily_sync_count; // v5.77: Daily sync retry cap
@@ -745,7 +753,7 @@ void get_a7672s();
 void prepare_and_send_status(char *number, bool alreadyLocked = false);
 void get_lat_long_date_time(char *number, bool alreadyLocked = false);
 void store_current_unsent_data();
-void get_gps_coordinates(bool alreadyLocked = true);
+bool get_gps_coordinates(bool alreadyLocked = true);
 void prepare_data_and_send();
 // (prototype above at line 90)
 

@@ -139,6 +139,13 @@ static int office_count(char nums[SMS_OFFICE_MAX][11]) {
   return c;
 }
 
+// v7.06: how many office numbers (GET CONFIG from the office page: the count only, not the numbers)
+int sms_office_number_count() {
+  char nums[SMS_OFFICE_MAX][11];
+  office_load(nums);
+  return office_count(nums);
+}
+
 static bool office_has(char nums[SMS_OFFICE_MAX][11], const char *from) {
   for (int i = 0; i < SMS_OFFICE_MAX; i++) {
     if (nums[i][0] && sms_number_same(from, nums[i])) return true;
@@ -226,9 +233,7 @@ static int sms_split_inbox(const char *list, bool complete) {
     if (ok && (!stop || ok < stop)) stop = ok;
     if (!stop) break;   // cut short: stays on the SIM
     size_t len = stop - body;
-    if (len >= sizeof(m->body)) len = sizeof(m->body) - 1;
-    memcpy(m->body, body, len);
-    m->body[len] = '\0';
+    sms_copy_body(m->body, sizeof(m->body), body, len); // v7.06: a long UCS2 one decoded, not cut
     n++;
     p = next;
   }
@@ -266,6 +271,12 @@ static void sms_run(sms_in_t *m) {
   char nums[SMS_OFFICE_MAX][11];
   office_load(nums);
   const char *stn = sms_stn();
+  // v7.06: an advert or private message with a '#' in it got "UNKNOWN COMMAND" as an answer. Office
+  // numbers, and anyone who wrote VARSHA, still get it.
+  if (cmd == SMS_CMD_UNKNOWN && !sms_has_keyword(m->body) && !office_has(nums, m->from)) {
+    debugf("[SMS] '#' but no command (from %s): ignored\n", m->from);
+    return;
+  }
   debugf("[SMS] Command %d from %s, value '%s'\n", (int)cmd, from10, arg);
 
   if (sms_cmd_needs_office(cmd) && !office_has(nums, m->from)) {

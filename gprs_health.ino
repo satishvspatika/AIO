@@ -415,6 +415,7 @@ void get_registration() {
   // (Netlight already enabled in start_gprs for faster visual feedback)
 
 
+  int denied_resets = 0; // v7.06
   while (!is_registered && (retries < no_of_retries)) {
     esp_task_wdt_reset();
     last_activity_time = millis(); // v5.85: Pet the safety heartbeat during
@@ -651,6 +652,9 @@ void get_registration() {
             } else if (qreg == 3) {
               strcpy(diag_reg_fail_type, "DENIED");
               // v5.56: Immediate Recovery for Denied status
+              // v7.06: 3 times a slot at most. It was done at every poll: with a SIM the network refuses (not
+              // active, barred) that kept the modem on for minutes more in every slot.
+              if (++denied_resets > 3) continue;
               debugln("[GPRS] Tower DENIED (3). Attempting CGATT Reset...");
               SerialSIT.println("AT+CGATT=0");
               waitForResponse("OK", 3000);
@@ -701,11 +705,10 @@ void get_registration() {
       recoverI2CBus(); // v5.82: Mitigation for power-spike induced I2C hangs
     }
     if (diag_consecutive_reg_fails >= 10) {
-      debugln("[GPRS] PERSISTENT REG FAIL. Resetting system...");
-      diag_consecutive_reg_fails =
-          0; // Prevent infinite persistent restart loop
-      vTaskDelay(1000 / portTICK_PERIOD_MS);
-      ESP.restart();
+      // v7.06: no restart here (see modem_cache_clear)
+      debugln("[GPRS] PERSISTENT REG FAIL. Modem starts from scratch next slot.");
+      diag_consecutive_reg_fails = 0;
+      modem_cache_clear();
     }
   }
 }
@@ -1021,7 +1024,8 @@ void prepare_and_send_status(char *gsm_no, bool alreadyLocked) {
     xSemaphoreGive(modemMutex);
 }
 
-void get_gps_coordinates(bool alreadyLocked) {
+// v7.06: true = a fresh fix from the network; false = none (lati/longi: the saved place, or 0)
+bool get_gps_coordinates(bool alreadyLocked) {
   set_sys_status("GETTING GPS");
   bool locked_by_us = false;
 
@@ -1031,7 +1035,7 @@ void get_gps_coordinates(bool alreadyLocked) {
     locked_by_us = true;
   } else {
     debugln("[GPS] Error: Modem Mutex Timeout - skipping GPS request");
-    return;
+    return false;
   }
 
   int tmp;
@@ -1079,7 +1083,7 @@ void get_gps_coordinates(bool alreadyLocked) {
           }
         }
         if (locked_by_us) xSemaphoreGive(modemMutex);
-        return; // SUCCESS
+        return true; // SUCCESS
       }
     }
     debugln("[GPS] Attempt failed (+CLBS error or timeout). Retrying in 2.5s...");
@@ -1095,6 +1099,7 @@ void get_gps_coordinates(bool alreadyLocked) {
   }
   verify_bearer_or_recover(); // Ensure network bearer is active before health telemetry
   if (locked_by_us) xSemaphoreGive(modemMutex);
+  return false;
 }
 
 void get_lat_long_date_time(char *gsm_no, bool alreadyLocked) {

@@ -14,7 +14,7 @@
 // SYSTEM 2 options: KSNDMC_ADDON, SPATIKA_GEN
 // SYSTEM 3 options: SPATIKA_GEN - AP
 
-#define FIRMWARE_VERSION "7.05"
+#define FIRMWARE_VERSION "7.06"
 
 // v6.57: the daily health report goes with the 13:00 OTA check (health_day.ino), as on the LPC
 // units. The separate Spatika health server (Contabo) and its remote commands are gone.
@@ -64,6 +64,11 @@
 #define OTA_DAY_SLOT 17                      // sampleNo of 13:00 (08:45 = 0)
 #define OTA_NIGHT_SLOT 65                    // sampleNo of 01:00
 #define OTA_CHECK_EVERY_SLOT 0               // 1 = bench build: check every slot
+// v7.06 (user, 16/12/2026): commands from the office page (GET STATUS, GET GPS, GET CONFIG, CHECK FOR
+// UPDATE), asked for once every OFFICE_CMD_EVERY slots after the slot's record (ota_esp.ino). None of them
+// changes a setting: those stay with the VARSHA SMS commands, as this link is plain HTTP.
+#define ENABLE_OFFICE_CMD 1
+#define OFFICE_CMD_EVERY 1                   // 1 = every slot (about 1 KB of data each time)
 
 #include "secrets.h"
 

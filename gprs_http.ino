@@ -3,6 +3,15 @@
 
 static bool http_stack_prepare(); // v6.56 M-3 (defined below)
 static bool queue_slot_record();                   // v7.04 (defined below)
+// v7.06: a web page where the server's short answer should be ("recharge your SIM" from the operator, a
+// proxy's own page): HTTP 200, but the record did not arrive. KSNDMC only: every answer seen from it says
+// Success (761 of 761), so a page is taken as delivered only with that word in it. The other servers'
+// answers have not been seen: a page from them still counts as delivered, or one that answers with a page
+// would never be taken to have accepted anything.
+static bool body_is_foreign_page(const char *b, const char *host) {
+  return strstr(host, "ksndmc.net") && (strstr(b, "<html") || strstr(b, "<HTML") || strstr(b, "<!doctype") || strstr(b, "<!DOCTYPE")) &&
+         !strstr(b, "Success") && !strstr(b, "SUCCESS");
+}
 static bool secondary_send_active = false;         // v7.04: dual mode, the copy to server 2 is being sent
 // v7.04: the backlog record that the server answered without accepting, and in how many slots (RTC
 // memory: kept over deep sleep; a restart starts the count again, which only costs more tries)
@@ -1258,6 +1267,8 @@ void send_http_data() {
   // nothing did. queue_slot_record does nothing if it is queued already.
   if (success_count == 0) {
     queue_slot_record();
+  } else if (success_count == 1) {
+    live_mark_clear(temp_sampleNo); // v7.06: delivered
   }
 
   // v7.02: 2 = this slot has no record to send (its write was aborted): the backlog still goes
@@ -1451,6 +1462,7 @@ void send_http_data() {
       }
 
       size_t backlogFileSize = (size_t)fileSize;
+      long last_start_pos = -1; // v7.06
       while (true) {
         // v7.70+: Granular Lock Pulse per record fetch
         if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(5000)) != pdTRUE) {
@@ -1464,6 +1476,14 @@ void send_http_data() {
         const long cut_at_fetch = backlog_cut_total;
         long record_start_pos = unsent_pointer_count;
         long next_record_pos = unsent_pointer_count;
+        // v7.06: the place did not move on after the last record: it could not be saved. Going on would send the
+        // same record again up to the slot's limit (or never end, on a blank line).
+        if (record_start_pos == last_start_pos) {
+          xSemaphoreGive(fsMutex);
+          debugln("[Backlog] Pointer did not move on (not saved). Stopping until the next slot.");
+          break;
+        }
+        last_start_pos = record_start_pos;
 
         File file_backlog = SPIFFS.open(unsent_file, FILE_READ);
         if (file_backlog && (size_t)unsent_pointer_count >= file_backlog.size()) {
@@ -1888,8 +1908,9 @@ int send_at_cmd_data(char *payload, bool robust) {
         bool srv_rejected = (strstr(body, "Rejected") || strstr(body, "rejected") ||
                              strstr(body, "REJECTED") || strstr(body, "Invalid") ||
                              strstr(body, "invalid"));
+        const bool foreign = !srv_rejected && body_is_foreign_page(body, httpSet[http_no].serverName); // v7.06
 
-        if (http_status >= 200 && http_status <= 202 && !srv_rejected) {
+        if (http_status >= 200 && http_status <= 202 && !srv_rejected && !foreign) {
           debugf("[HTTP] Direct TCP Socket POST delivered (HTTP %d).\n", http_status);
           diag_rejected_count = 0;
           // v6.56 H-3: This path never synced the clock, so in builds without the
@@ -1917,8 +1938,9 @@ int send_at_cmd_data(char *payload, bool robust) {
             sync_rtc_from_http_header(modem_response_buf);
             strncpy(diag_http_fail_reason, "REJECTED", sizeof(diag_http_fail_reason) - 1);
           } else {
-            snprintf(diag_http_fail_reason, sizeof(diag_http_fail_reason), "HTTP_%d", http_status);
-            debugf("[HTTP] Server answered HTTP %d.\n", http_status);
+            if (foreign) snprintf(diag_http_fail_reason, sizeof(diag_http_fail_reason), "WEB_PAGE"); // v7.06
+            else snprintf(diag_http_fail_reason, sizeof(diag_http_fail_reason), "HTTP_%d", http_status);
+            debugf("[HTTP] Server answered HTTP %d%s.\n", http_status, foreign ? " with a web page" : "");
           }
           SerialSIT.println("AT+CIPCLOSE=0");
           waitForResponse("OK", 2000);
@@ -2151,7 +2173,7 @@ int send_at_cmd_data(char *payload, bool robust) {
   // accepted" and the record could be set aside although the server had stored it. A body that
   // could not be read at all is left unknown (0: sent again; a duplicate at worst, never a loss).
   (void)is_success;
-  bool success = body_read && !is_rejected && !is_invalid;
+  bool success = body_read && !is_rejected && !is_invalid && !body_is_foreign_page(payload_ptr, httpSet[http_no].serverName); // v7.06: page
 
   if (success) {
     debugln("GPRS SEND : It is a Success");
@@ -2304,6 +2326,7 @@ static bool queue_slot_record() {
   portEXIT_CRITICAL(&syncMux);
   if (last_unsent_sampleNo == snap_sampleNo) {
     debugln("[STORE] Slot record already in the backlog.");
+    live_mark_clear(snap_sampleNo); // v7.06
     return true;
   }
   if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(5000)) != pdTRUE) {
@@ -2338,6 +2361,7 @@ static bool queue_slot_record() {
     }
   }
   xSemaphoreGive(fsMutex);
+  if (queued) live_mark_clear(snap_sampleNo); // v7.06
   return queued;
 }
 

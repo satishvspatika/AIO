@@ -208,8 +208,8 @@ bool health_report_due() {
   return m >= 12 * 60 + 30 || m < 8 * 60 + 45;
 }
 
-void health_append_report(char *out, size_t n) {
-  const hd_day_t *t = &hd_prev;
+// The fault codes now ("hs")
+static void health_append_codes(char *out, size_t n) {
   char hs[64] = "";
   auto code = [&](const char *c) {
     if (strlen(hs) + strlen(c) + 2 < sizeof(hs)) {
@@ -231,15 +231,10 @@ void health_append_report(char *out, size_t n) {
   if (diag_wd_fail) code("WD_FAIL");
 #endif
   hd_add(out, n, "hs", hs[0] ? hs : "OK");
-  hd_addf(out, n, "day", "%lu", (unsigned long)t->day);
-  hd_addf(out, n, "sent", "%u", t->sent);
-  hd_addf(out, n, "bk", "%u", t->bk);
-  if (t->bd_n) hd_addf(out, n, "bd", "%.2f", t->bd_sum / t->bd_n);
-  if (t->bn_n) hd_addf(out, n, "bn", "%.2f", t->bn_sum / t->bn_n);
-  if (t->bmin < 90.0f) hd_addf(out, n, "bmin", "%.2f", t->bmin);
-  hd_addf(out, n, "ne", "%u", t->ne);
-  if (t->err[0]) hd_add(out, n, "err", t->err);
-  if (t->awake_n) hd_addf(out, n, "dur", "%lu", (unsigned long)(t->awake_s / t->awake_n));
+}
+
+// What the unit sees now: battery to restarts
+static void health_append_now(char *out, size_t n) {
   hd_addf(out, n, "bv", "%.2f", li_bat_val);
   hd_addf(out, n, "sv", "%.2f", solar_val);
   if (signal_strength < 0 && signal_strength > -120) hd_addf(out, n, "sig", "%d", (int)signal_strength);
@@ -251,12 +246,49 @@ void health_append_report(char *out, size_t n) {
   hd_addf(out, n, "wdt", "%u", hd_wdt);
   hd_addf(out, n, "clk", "%ld", hd_clk);
   hd_addf(out, n, "pon", "%u", v657_rtc.pon);
+}
+
+// Where it is, and its sensors
+static void health_append_place(char *out, size_t n) {
   if (lati != 0.0 || longi != 0.0) hd_addf(out, n, "gps", "%.5f,%.5f", lati, longi);
 #if SYSTEM == 1 || SYSTEM == 2 || SYSTEM == 3
   hd_addf(out, n, "sens", "TH-%s,WS-%s,WD-%s",
           (diag_temp_cv || diag_hum_cv || diag_temp_erv || diag_hum_erv || diag_temp_erz || diag_hum_erz) ? "ERR" : "OK",
           (diag_ws_cv || diag_ws_erv) ? "ERR" : "OK", diag_wd_fail ? "ERR" : "OK");
 #endif
+}
+
+// v7.06: GET STATUS from the office page: the report's figures as they are now, the last record made and
+// the unit's clock. Not the day's counts, and nothing is marked as reported.
+void health_append_status(char *out, size_t n) {
+  health_append_codes(out, n);
+  health_append_now(out, n);
+  health_append_place(out, n);
+  if (last_recorded_yy >= 2024) {
+    hd_addf(out, n, "last", "%04d-%02d-%02d %02d:%02d", last_recorded_yy, last_recorded_mm, last_recorded_dd,
+            last_recorded_hr, last_recorded_min);
+  }
+  int y, mo, d, h, mi;
+  portENTER_CRITICAL(&rtcTimeMux);
+  y = current_year; mo = current_month; d = current_day; h = current_hour; mi = current_min;
+  portEXIT_CRITICAL(&rtcTimeMux);
+  hd_addf(out, n, "now", "%04d-%02d-%02d %02d:%02d", y, mo, d, h, mi);
+}
+
+void health_append_report(char *out, size_t n) {
+  const hd_day_t *t = &hd_prev;
+  health_append_codes(out, n);
+  hd_addf(out, n, "day", "%lu", (unsigned long)t->day);
+  hd_addf(out, n, "sent", "%u", t->sent);
+  hd_addf(out, n, "bk", "%u", t->bk);
+  if (t->bd_n) hd_addf(out, n, "bd", "%.2f", t->bd_sum / t->bd_n);
+  if (t->bn_n) hd_addf(out, n, "bn", "%.2f", t->bn_sum / t->bn_n);
+  if (t->bmin < 90.0f) hd_addf(out, n, "bmin", "%.2f", t->bmin);
+  hd_addf(out, n, "ne", "%u", t->ne);
+  if (t->err[0]) hd_add(out, n, "err", t->err);
+  if (t->awake_n) hd_addf(out, n, "dur", "%lu", (unsigned long)(t->awake_s / t->awake_n));
+  health_append_now(out, n);
+  health_append_place(out, n);
 }
 
 // The server answered the check that carried the report

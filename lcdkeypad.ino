@@ -1217,6 +1217,7 @@ void lcdkeypad(void *pvParameters) {
                  }
                  debugln("[LCD] Wipe complete. Rebooting...");
                  vTaskDelay(2000 / portTICK_PERIOD_MS);
+                 fault_guard_asked(); // v7.06: asked for, not a fault
                  ESP.restart();
               } else {
                  debugln("[LCD] ERROR: Failed to acquire i2cMutex during RF_RES factory wipe!");
@@ -1264,6 +1265,7 @@ void lcdkeypad(void *pvParameters) {
                     xSemaphoreGive(i2cMutex);
                  }
                  vTaskDelay(2000 / portTICK_PERIOD_MS);
+                 fault_guard_asked(); // v7.06: asked for, not a fault
                  ESP.restart();
               } else {
                  debugln("[LCD] ERROR: Failed to acquire i2cMutex during DELETE_DATA!");
@@ -1326,7 +1328,7 @@ void lcdkeypad(void *pvParameters) {
                    int daysInMonth[] = {0,31,28,31,30,31,30,31,31,30,31,30,31};
                    if ((yr%4==0 && yr%100!=0) || (yr%400==0)) daysInMonth[2]=29;
                    dy++; 
-                   if (dy > daysInMonth[mo]) { dy=1; mo++; if(mo>12){mo=1; yr++;} }
+                   if (mo >= 1 && mo <= 12 && dy > daysInMonth[mo]) { dy=1; mo++; if(mo>12){mo=1; yr++;} }
                 }
 
                 char fn[50]; snprintf(fn, 50, "/%s_%04d%02d%02d.txt", station_name, yr, mo, dy);
@@ -1356,17 +1358,20 @@ void lcdkeypad(void *pvParameters) {
                     if (SPIFFS.exists(fn)) {
                       File f = SPIFFS.open(fn, FILE_READ);
                       bool found = false;
-                      char line[128];
-                      while(f.available()) {
+                      char line[160] = "";
+                      while(f && f.available()) {
                          String l = f.readStringUntil('\n');
-                         if (l.substring(0,2).toInt() == sNo) { strcpy(line, l.c_str()); found = true; break; }
+                         if (l.substring(0,2).toInt() == sNo) { snprintf(line, sizeof(line), "%s", l.c_str()); found = true; break; } // v7.06: a merged line can be longer
                       }
-                      f.close();
+                      if (f) f.close();
+                      // v7.06: given back before the result is shown (5 s): held, a slot starting just then
+                      // could not read its day file and lost its record and rain
+                      xSemaphoreGive(fsMutex);
 
                       if (found) {
                          float tf=0, hf=0, af=0, rf=0; int wf=0;
                          if (SYSTEM == 0) {
-                            float irf, crf; sscanf(line, "%*d,%*[^,],%*[^,],%f,%f", &irf, &crf);
+                            float irf = 0, crf = 0; sscanf(line, "%*d,%*[^,],%*[^,],%f,%f", &irf, &crf);
                             if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
                                lcd.clear();
                                lcd.setCursor(0,0); lcd.print("CUM_RF:"); lcd.setCursor(0,1); lcd.print(crf,2);
@@ -1406,12 +1411,12 @@ void lcdkeypad(void *pvParameters) {
                         vTaskDelay(2000/portTICK_PERIOD_MS); 
                       }
                     } else { 
+                       xSemaphoreGive(fsMutex); // v7.06
                        if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
                           lcd.clear(); lcd.print("FILE NOT FOUND"); xSemaphoreGive(i2cMutex);
                        }
                        vTaskDelay(2000/portTICK_PERIOD_MS); 
                     }
-                    xSemaphoreGive(fsMutex);
                 } else {
                    debugln("[UI] Mutex Timeout: Skipping search.");
                 }

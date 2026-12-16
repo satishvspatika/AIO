@@ -392,6 +392,8 @@ void gprs(void *pvParameters) {
 
           // v6.56: ESP32 OTA check/download, after the slot's record and backlog
           // (v6.57: the day check also carries the daily health report, health_day.ino)
+          // v7.06: first the office page's commands (one of them asks for the check now)
+          office_cmd_step(sampleNo);
           ota_slot_step(sampleNo);
         } else if (gprs_mode == eGprsSignalForStoringOnly) {
           if (skip_primary_http) {
@@ -437,6 +439,7 @@ void gprs(void *pvParameters) {
 
       debugln("[CMD] Factory Reset Complete. Restarting...");
       vTaskDelay(3000 / portTICK_PERIOD_MS);
+      fault_guard_asked(); // v7.06: asked for, not a fault
       ESP.restart();
     }
 

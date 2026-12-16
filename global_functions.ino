@@ -353,6 +353,7 @@ void start_deep_sleep() {
   flushSerialSIT(); // Drain modem UART before entering deep sleep
   debugln("[PWR] Entering Deep Sleep");
 
+  fault_guard_clear(); // v7.06: only here: a hang or crash in the shutdown steps above must count
   esp_deep_sleep_start();
   
   // Phase 9 Fix: Nuclear fallback. esp_deep_sleep_start() should never logically return.
@@ -1499,8 +1500,14 @@ void save_unsent_pointer_locked(long ptr) {
     debugln("[SPIFFS] Pointer save failed (open tmp)");
     return;
   }
-  fTmp.print(ptr);
+  // v7.06: an empty file (flash full) would read as 0 and send the whole backlog again: the old one stays
+  const bool written = fTmp.print(ptr) > 0;
   fTmp.close();
+  if (!written) {
+    SPIFFS.remove("/unsent_ptr.tmp");
+    debugln("[SPIFFS] Pointer save failed (write)");
+    return;
+  }
   SPIFFS.remove("/unsent_pointer.txt");
   if (!SPIFFS.rename("/unsent_ptr.tmp", "/unsent_pointer.txt")) {
     debugln("[SPIFFS] Pointer save failed (rename)");
@@ -1584,7 +1591,15 @@ void advance_backlog_pointer(long next_record_pos, long cut_at_fetch) {
 bool backlog_append_locked(const char *line) {
   const size_t n = line ? strlen(line) : 0;
   if (n < 10) return false;
-  pruneFile("/unsent.txt", (size_t)BACKLOG_MAX_RECORDS * record_length, true);
+  if (!SPIFFS.exists("/unsent.txt")) {
+    // v7.06: a new backlog starts at its beginning. Power lost between deleting the old backlog and its
+    // pointer left the old place: the new records below it were taken as sent and deleted.
+    SPIFFS.remove("/unsent_pointer.txt");
+    SPIFFS.remove("/unsent_ptr.tmp");
+    unsent_pointer_count = 0;
+  } else {
+    pruneFile("/unsent.txt", (size_t)BACKLOG_MAX_RECORDS * record_length, true);
+  }
   File f = SPIFFS.open("/unsent.txt", FILE_APPEND);
   if (!f) {
     debugln("[Backlog] [ERR] /unsent.txt not opened: record not queued");
@@ -1599,6 +1614,66 @@ bool backlog_append_locked(const char *line) {
   if (diag_backlog_total < 999999) diag_backlog_total++;
   return true;
 }
+
+// ---- v7.06 live mark
+// The slot's record goes to the day file first and to the backlog only when its send has failed. A
+// brownout, crash or power cut in between (the modem draws most just then) left it in the day file only:
+// after the restart the slot counted as done, so the server never got it. The mark (NVS: survives a
+// power cut) says which slot is written but not yet delivered or queued; the next slot that runs queues
+// it. If the send had in fact got through, the server gets the same record twice, character for character.
+// Value: day * 100 + slot, day as met_day_key (the day file's date). 0 or none: nothing waiting.
+static uint64_t live_mark_read() {
+  uint64_t v = 0;
+  Preferences p;
+  if (p.begin("livemark", true)) {
+    v = p.getULong64("m", 0);
+    p.end();
+  }
+  return v;
+}
+static void live_mark_write(uint64_t v) {
+  Preferences p;
+  if (!p.begin("livemark", false)) return;
+  if (p.getULong64("m", 0) != v) p.putULong64("m", v);
+  p.end();
+}
+void live_mark_set(uint32_t day, int slot) { live_mark_write((uint64_t)day * 100u + (unsigned)slot); }
+// slot: the one delivered or queued. Another slot's mark stays (a send that ran on into the next slot).
+void live_mark_clear(int slot) {
+  const uint64_t v = live_mark_read();
+  if (v != 0 && (int)(v % 100u) == slot) live_mark_write(0);
+}
+// Start of a slot (day, slot), before anything is written. Takes fsMutex.
+void live_mark_recover(uint32_t day, int slot) {
+  const uint64_t v = live_mark_read();
+  if (v == 0) return;
+  const uint32_t mday = (uint32_t)(v / 100u);
+  const int mslot = (int)(v % 100u);
+  if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(15000)) != pdTRUE) return; // the mark stays if nothing replaces it
+  char path[40], buf[256];
+  snprintf(path, sizeof(path), "/%s_%08lu.txt", station_name, (unsigned long)mday);
+  bool found = false, queued = false;
+  File f = SPIFFS.open(path, FILE_READ);
+  if (f) {
+    const size_t fs = f.size(), ra = 3 * (size_t)record_length;
+    const size_t off = fs > ra ? fs - ra : 0;
+    f.seek(off);
+    const int n = f.readBytes(buf, sizeof(buf) - 3);
+    buf[n > 0 ? n : 0] = '\0';
+    f.close();
+    found = pick_last_record(buf, off == 0, RECORD_COMMAS) && atoi(buf) == mslot;
+  }
+  if (found) {
+    trim_whitespace(buf);
+    strcat(buf, "\r\n");
+    queued = backlog_append_locked(buf);
+    if (queued && mday == day && mslot == slot) last_unsent_sampleNo = slot;
+    debugf("[STORE] Slot %d was written but its send was cut off: %s.\n", mslot, queued ? "queued" : "NOT queued");
+  }
+  xSemaphoreGive(fsMutex);
+  if (queued || !found) live_mark_write(0);
+}
+// ---- end of v7.06 live mark
 
 // v7.04: a backlog record the server keeps refusing is moved to /rejected.txt (kept on the unit,
 // readable from the web page's file list) and the pointer goes past it, both under one fsMutex

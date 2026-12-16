@@ -94,6 +94,9 @@ static Preferences ota_prefs;
 static uint8_t ota_buf[OTA_RESP_MAX + 16];
 static int ota_buf_len = 0;
 static bool ota_sock_open = false;
+// v7.06: office commands (office_cmd_step). Declared here: the update check and SEND STATUS clear the count
+static int ota_http_tries = 2;                        // connections tried per request (1 for a slot's first command question)
+static RTC_DATA_ATTR uint8_t office_cmd_misses = 0;   // questions in a row with no answer from the office
 
 // v6.64: into o, with its own Preferences handle, so the keypad check (GPRS task) can read the saved
 // state while the scheduler task's ota_confirm_step() has st and ota_prefs in use
@@ -295,7 +298,7 @@ static bool ota_sock_connect() {
 static int ota_http_get(const char *path, const uint8_t **body, int *status) {
   *status = 0;
   *body = NULL;
-  for (int attempt = 0; attempt < 2; attempt++) {
+  for (int attempt = 0; attempt < ota_http_tries; attempt++) {
     if (!ota_sock_open && !ota_sock_connect()) continue;
     char req[900];             // v6.57: the day check carries the health report
     const int len = snprintf(req, sizeof(req), "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: aio9\r\n\r\n", path,
@@ -429,11 +432,15 @@ void ota_boot_init() {
     return;
   }
   const esp_reset_reason_t r = esp_reset_reason();
-  if (r == ESP_RST_PANIC || r == ESP_RST_INT_WDT || r == ESP_RST_TASK_WDT || r == ESP_RST_WDT) {
+  // v7.06: also a restart the firmware made itself (a hang ended by the lock or awake recovery, no memory
+  // for a task). Those were not counted, and they also set the undelivered-slot count back to 0: an image
+  // that hung in every slot was never given up. Restarts asked for by keypad or SMS don't count.
+  if (r == ESP_RST_PANIC || r == ESP_RST_INT_WDT || r == ESP_RST_TASK_WDT || r == ESP_RST_WDT ||
+      (r == ESP_RST_SW && !fault_guard_was_asked())) {
     st.crashes++;
     ota_save();
     debugf("[OTA] New image crashed (%u of %u allowed).\n", (unsigned)st.crashes, (unsigned)OTA_MAX_TRIAL_CRASHES);
-    if (st.crashes >= OTA_MAX_TRIAL_CRASHES) ota_go_back("crashed at start-up", OTA_WHY_CRASH);
+    if (st.crashes >= OTA_MAX_TRIAL_CRASHES) ota_go_back("crashed or hung", OTA_WHY_CRASH);
   }
 }
 
@@ -721,6 +728,7 @@ bool ota_keypad_status() {
   const int blen = ota_http_get(path, &body, &status);
   const bool ok = blen >= 4 && status == 200 && strncmp((const char *)body, "OTA ", 4) == 0;
   ota_sock_close();
+  if (ok) office_cmd_misses = 0;   // v7.06: the office can be reached: commands are asked for again
   debugf("[OTA] SEND STATUS: %s (HTTP %d)\n", ok ? "the office answered" : "no answer from the office", status);
   return ok;
 #else
@@ -728,8 +736,126 @@ bool ota_keypad_status() {
 #endif
 }
 
+// ---------------------------------------------------------------- commands from the office page (v7.06)
+// User, 16/12/2026: the VARSHA GET_ commands from the office page, as SMS is unreliable. Every
+// OFFICE_CMD_EVERY slots, after the slot's record, the unit asks
+//   GET /lpc/cmd?id=E<stn>&p=<type>&v=<version>                       ->  "CMD NONE" or "CMD <n> <NAME>"
+// runs it, and gives its answer with the next request, which may bring the next command:
+//   GET /lpc/cmd?id=E<stn>&p=<type>&v=<version>&a=<n>&r=OK|UNKNOWN[&<field>=<value>...]
+// The office gives a command again until it is answered (8 times at most), so a lost answer costs only a repeat: all the
+// commands here are safe to repeat and none changes a setting. An office server from before this answers
+// 404: no commands. SMS stays as it was.
+//   STATUS  health_append_status()          CONFIG  versions, servers, modes
+//   GPS     a fresh location                UPDATE  the OTA check now (ota_slot_step, same slot)
+#define OFFICE_CMD_MAX 4            // commands a slot
+#define OFFICE_CMD_NEEDS_S 180      // not started this close to the next slot boundary
+#define OFFICE_CMD_GPS_NEEDS_S 300  // a location takes up to 1.5 min: left for the next slot if later
+// Battery (user, 16/12/2026). The modem is on for the slot's record anyway; a question adds a few seconds. Where
+// the office can't be reached (a SIM that blocks it, no network) a try takes up to about 40 s: one connection
+// only, and after this many questions in a row with no answer none is asked until the office has answered the
+// twice-a-day update check or a SEND STATUS. Nothing is asked on a GPRS battery known to be below the limit.
+#define OFFICE_CMD_QUIET_AFTER 4
+#define OFFICE_CMD_MIN_BATTERY_V 3.7f   // only where the unit is known to have the divider (gprs_bat_low_known)
+static bool office_update_asked = false;
+
+// ---- v7.06 office command parse
+// "CMD 12 STATUS": the command's number in *id, its name in name. False: no command (or not understood).
+static bool office_cmd_parse(const char *answer, unsigned long *id, char *name, size_t n) {
+  char w[16] = "";
+  unsigned long v = 0;
+  if (sscanf(answer, "CMD %lu %15[A-Z_]", &v, w) != 2 || v == 0) return false;
+  *id = v;
+  snprintf(name, n, "%s", w);
+  return true;
+}
+// ---- end of v7.06 office command parse
+
+void office_cmd_step(int slot) {
+#if ENABLE_ESP_OTA == 1 && ENABLE_OFFICE_CMD == 1
+  office_update_asked = false;
+  if (ota_type() == 0 || slot % OFFICE_CMD_EVERY != 0 || seconds_to_boundary() < OFFICE_CMD_NEEDS_S) return;
+  if (office_cmd_misses >= OFFICE_CMD_QUIET_AFTER) {
+    debugln("[CMD] Office not reached lately: not asked until an update check or SEND STATUS gets through.");
+    return;
+  }
+  if (gprs_bat_low_known(OFFICE_CMD_MIN_BATTERY_V)) {
+    debugln("[CMD] GPRS battery low: office not asked for commands.");
+    return;
+  }
+  if (xSemaphoreTake(modemMutex, pdMS_TO_TICKS(10000)) != pdTRUE) {
+    debugln("[CMD] Modem busy: office not asked this slot.");
+    return;
+  }
+  char stn[16], base[64];
+  static char path[760];
+  ota_station_id(stn, sizeof(stn));
+  snprintf(base, sizeof(base), "/lpc/cmd?id=%s&p=%d&v=%s", stn, ota_type(), FIRMWARE_VERSION);
+  snprintf(path, sizeof(path), "%s", base);
+  for (int done = 0;; done++) {
+    int status = 0;
+    const uint8_t *body = NULL;
+    ota_http_tries = done ? 2 : 1;   // an answer is worth a second connection: lost, the command runs again
+    const int blen = ota_http_get(path, &body, &status);
+    ota_http_tries = 2;
+    if (blen < 0 || status == 0) {
+      office_cmd_misses++;
+      debugf("[CMD] No answer from the office (%u in a row).\n", (unsigned)office_cmd_misses);
+      break;
+    }
+    office_cmd_misses = 0;
+    char answer[48], name[16];
+    unsigned long id = 0;
+    snprintf(answer, sizeof(answer), "%.*s", blen < 47 ? blen : 47, (const char *)body);
+    if (status != 200 || !office_cmd_parse(answer, &id, name, sizeof(name))) {
+      debugln("[CMD] No command from the office.");
+      break;
+    }
+    if (done >= OFFICE_CMD_MAX || pending_manual_status || pending_manual_gps ||
+        seconds_to_boundary() < OFFICE_CMD_NEEDS_S) {
+      debugln("[CMD] The office has another command: next slot.");
+      break;
+    }
+    debugf("[CMD] Office command %lu: %s\n", id, name);
+    snprintf(path, sizeof(path), "%s&a=%lu&r=OK", base, id);
+    if (strcmp(name, "STATUS") == 0) {
+      health_append_status(path, sizeof(path));
+    } else if (strcmp(name, "CONFIG") == 0) {
+      hd_addf(path, sizeof(path), "img", "%08lX", (unsigned long)running_image_id());
+      hd_add(path, sizeof(path), "unit", UNIT);
+      hd_addf(path, sizeof(path), "mode", "%d", server_mode);
+      if (secondaryServer.serverName[0]) {
+        hd_addf(path, sizeof(path), "s2", "%.38s:%.6s", secondaryServer.serverName, secondaryServer.Port);
+      }
+      hd_addf(path, sizeof(path), "srv", "%.38s:%d", ota_server_host(), ota_server_port());
+      hd_addf(path, sizeof(path), "nums", "%d", sms_office_number_count());
+      hd_add(path, sizeof(path), "stop", live_post_muted ? "1" : "0");
+    } else if (strcmp(name, "GPS") == 0) {
+      if (seconds_to_boundary() < OFFICE_CMD_GPS_NEEDS_S) {
+        debugln("[CMD] Too late in the slot for a location: next slot.");
+        break;
+      }
+      ota_sock_close();                           // the location needs the modem's data context to itself
+      const bool fresh = get_gps_coordinates(true);
+      const bool have = (lati != 0.0 || longi != 0.0);
+      if (have) hd_addf(path, sizeof(path), "gps", "%.5f,%.5f", lati, longi);
+      hd_add(path, sizeof(path), "fix", fresh ? "NEW" : have ? "SAVED" : "NONE");
+    } else if (strcmp(name, "UPDATE") == 0) {
+      office_update_asked = true;                 // ota_slot_step, called next
+    } else {
+      snprintf(path, sizeof(path), "%s&a=%lu&r=UNKNOWN", base, id);
+    }
+  }
+  ota_sock_close();
+  xSemaphoreGive(modemMutex);
+#else
+  (void)slot;
+#endif
+}
+
 void ota_slot_step(int slot) {
 #if ENABLE_ESP_OTA == 1
+  const bool asked = office_update_asked;   // v7.06: CHECK FOR UPDATE from the office page
+  office_update_asked = false;
   // v6.61: a unit stopped by SMS (VARSHA STOP) still checks in: the office sees it (health "STOPPED")
   // instead of a station gone silent, and can still update it
   if (ota_type() == 0) return;
@@ -748,7 +874,7 @@ void ota_slot_step(int slot) {
   ota_confirm_step();
   ota_load();
   const uint32_t running = running_image_id();
-  if (!was_on_trial && !ota_due(slot)) return;
+  if (!was_on_trial && !asked && !ota_due(slot)) return;
   if (xSemaphoreTake(modemMutex, pdMS_TO_TICKS(10000)) != pdTRUE) {
     debugln("[OTA] Modem busy: check put off.");
     return;
@@ -777,6 +903,7 @@ void ota_slot_step(int slot) {
   if (blen > 0 && status == 200) {
     snprintf(answer, sizeof(answer), "%.*s", blen < 79 ? blen : 79, (const char *)body);
     if (with_report && strncmp(answer, "OTA ", 4) == 0) health_report_sent();
+    if (strncmp(answer, "OTA ", 4) == 0) office_cmd_misses = 0;   // v7.06: commands are asked for again
   }
   // v7.04: a unit stopped by SMS (VARSHA STOP) sends no records, so a new image on trial could never
   // deliver one: it stayed on trial for good (neither kept nor given back) and checked every slot. For

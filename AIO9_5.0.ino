@@ -30,6 +30,8 @@
 #include "esp_ota_ops.h"   // v6.63: esp_app_get_description(), esp_ota_get_partition_description()
 #include "esp_system.h"    // v7.04: esp_system_abort() in the stack overflow hook
 static void crash_loop_rest(); // v7.04 (defined at the end of this file)
+#include "fault_guard.h"
+RTC_NOINIT_ATTR static fault_guard_t fault_guard; // v7.06
 
 
 const int chipSelect = SS;
@@ -526,6 +528,14 @@ void setup() {
   // v6.56 OTA: before any task starts. A new image on trial counts its crash restarts here and
   // goes back to the old firmware after too many (the units' bootloader has no rollback).
   ota_boot_init();
+  // v7.06: restarts in a row without a normal sleep between them (fault_guard.h). After ota_boot_init, so a
+  // new image on trial that crashes still goes back to the old one first.
+  fg_boot(&fault_guard, esp_reset_reason() == ESP_RST_POWERON, esp_reset_reason() == ESP_RST_DEEPSLEEP);
+  if (fg_rest_due(&fault_guard, 1)) {
+    debugln("[BOOT] [WARN] Start-up keeps failing: resting 15 min.");
+    ULP_COUNTING(ULP_WAKEUP_TC); // the rain count goes on while it rests
+    deep_rest(900);
+  }
   // v5.75: Force-Enable Logs (Clears stale RTC RAM silence flags)
   bearer_recovery_active = false;
 
@@ -1366,6 +1376,10 @@ void setup() {
 
   // v7.04: after the ULP program and the anchors (the rain count goes on while it rests)
   if (essential_crash_loop) crash_loop_rest();
+  if (fg_rest_due(&fault_guard, 0)) { // v7.06
+    debugln("[BOOT] [WARN] 4 restarts in a row without a normal sleep: resting 15 min.");
+    deep_rest(900);
+  }
 
   if (xTaskCreatePinnedToCore(rtcRead, "rtcReadTask", 8192, NULL, 2, &rtcRead_h, 1) != pdPASS) { // Core 1
     debugln("[BOOT] [ERR] rtcReadTask not created (memory). Restarting.");
@@ -1579,12 +1593,25 @@ void initialize_hw() {
   if (SPIFFS.begin(false, "/spiffs", 10, "spiffs")) {
     spiffs_mounted = true;
   } else {
-    debugln("[BOOT] SPIFFS mount failed (-10025). Formatting filesystem...");
-    SPIFFS.end();
-    vTaskDelay(100 / portTICK_PERIOD_MS);
-    if (SPIFFS.begin(true, "/spiffs", 10, "spiffs")) {
-      spiffs_mounted = true;
-      debugln("[BOOT] SPIFFS Formatted and Mounted Successfully!");
+    // v7.06: two more tries before formatting (a format deletes every record on the unit; it was done after
+    // one failed mount). One format per power-on or restart: a flash that cannot be formatted was formatted
+    // again at every wake, about a minute awake each time. The watchdog does not watch this task meanwhile:
+    // on the 16 MB board a format can take longer than its 120 s, and the restart began the format again.
+    for (int t = 0; t < 2 && !spiffs_mounted; t++) {
+      SPIFFS.end();
+      vTaskDelay(300 / portTICK_PERIOD_MS);
+      spiffs_mounted = SPIFFS.begin(false, "/spiffs", 10, "spiffs");
+    }
+    static RTC_DATA_ATTR bool format_failed = false;
+    if (!spiffs_mounted && !format_failed) {
+      debugln("[BOOT] SPIFFS mount failed 3 times. Formatting filesystem...");
+      SPIFFS.end();
+      vTaskDelay(100 / portTICK_PERIOD_MS);
+      esp_task_wdt_delete(NULL);
+      spiffs_mounted = SPIFFS.begin(true, "/spiffs", 10, "spiffs");
+      esp_task_wdt_add(NULL);
+      format_failed = !spiffs_mounted;
+      if (spiffs_mounted) debugln("[BOOT] SPIFFS Formatted and Mounted Successfully!");
     }
   }
 
@@ -2071,6 +2098,7 @@ bool keep_state_init(int reset_reason) {
 // Before restarting into another firmware image (OTA install or go-back, SD install): that image may
 // not keep these words up to date, so this image must not trust them if it is started again later.
 void keep_state_invalidate() {
+  fg_clear(&fault_guard); // v7.06: the next image starts with a clean count
   RTC_SLOW_MEM[U_KEEP_MAGIC] = 0;
 }
 
@@ -2169,6 +2197,18 @@ void ULP_COUNTING(uint32_t us) {
 // loop, not a unit stopped for good). Called from setup() before any task exists.
 static void crash_loop_rest() {
   diag_crash_count = 0;
+  deep_rest(900);
+}
+
+// v7.06: called as a normal sleep starts (the last thing before it: a fault in the shutdown steps counts)
+void fault_guard_clear() { fg_clear(&fault_guard); }
+void fault_guard_asked() { fg_ask(&fault_guard); }          // before a restart asked for by keypad or SMS
+bool fault_guard_was_asked() { return fg_asked(&fault_guard); } // ota_boot_init only (before fg_boot)
+
+// v7.06: sleeps this long with the modem and the display off and the rain counting, then starts again. From
+// setup() or the clock task (rtcRead.ino). A key wakes it, so somebody on site can still use the unit.
+void deep_rest(uint32_t seconds) {
+  pinMode(26, OUTPUT);
   digitalWrite(26, LOW); // modem power off (it was powered early in initialize_hw)
   gpio_hold_en(GPIO_NUM_26);
 #if USE_NUVOTON_UI == 1
@@ -2184,13 +2224,24 @@ static void crash_loop_rest() {
   rtc_gpio_set_level(GPIO_NUM_32, 0);
   rtc_gpio_hold_en(GPIO_NUM_32);
 #else
+  pinMode(32, OUTPUT);
   digitalWrite(32, LOW); // LCD rail off
   gpio_hold_en(GPIO_NUM_32);
 #endif
   gpio_deep_sleep_hold_en();
+  rtc_gpio_init(GPIO_NUM_27); // key wake, as start_deep_sleep (not while the pin reads low: it would wake at once)
+  rtc_gpio_set_direction(GPIO_NUM_27, RTC_GPIO_MODE_INPUT_ONLY);
+  rtc_gpio_pullup_en(GPIO_NUM_27);
+  rtc_gpio_pulldown_dis(GPIO_NUM_27);
+  delayMicroseconds(50);
+  if (gpio_get_level(GPIO_NUM_27) == 1) esp_sleep_enable_ext0_wakeup(GPIO_NUM_27, LOW);
+  if (sd_card_ok) { // as start_deep_sleep: the card draws current while its bus is open
+    SD.end();
+    SPI.end();
+  }
   REG_SET_FIELD(RTC_CNTL_TIMER2_REG, RTC_CNTL_ULPCP_TOUCH_START_WAIT, 0x20); // as start_deep_sleep
   esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
-  esp_sleep_enable_timer_wakeup(900ULL * uS_TO_S_FACTOR);
+  esp_sleep_enable_timer_wakeup((uint64_t)seconds * uS_TO_S_FACTOR);
   Serial.flush();
   esp_deep_sleep_start();
 }

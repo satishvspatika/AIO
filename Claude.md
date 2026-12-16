@@ -108,3 +108,38 @@ Also in 7.04: server answers (3/4) no longer trigger radio resets or the hourly 
    - The boot-time file walk (crash leftovers, legacy names) runs only after a power-on or restart, not on every wake from sleep (`initialize_hw`, `rr != DEEPSLEEP_RESET`).
    - compile.sh checks each flash size's own app slot (was the 8 MB limit for all).
    - Checked, no change: worst-case task stacks from the compiler call graph (every task has spare); 73 KB of 320 KB RAM static; the heap starts fresh at each sleep (and the 20-min awake restart); 4 MB builds fit (TWS 92 %, TRG 91 %); an OTA image bigger than the slot is ignored before download.
+
+## ✅ AIO9 7.06 (2026-12-16): commands from the office page
+
+34. **Office commands** (user: the VARSHA GET_ commands from the office page, as SMS is unreliable). Not yet run on a unit:
+   - `office_cmd_step` (ota_esp.ino, called in gprs_core.ino before `ota_slot_step`): once a slot after its record, `GET /lpc/cmd`; STATUS, GPS, CONFIG, UPDATE, up to 4 a slot. None changes a setting (plain HTTP): settings stay with SMS.
+   - Battery: one connection try for the slot's question (two for an answer); after 4 unanswered questions in a row none until an update check or SEND STATUS gets through; none below 3.7 V on a unit known to have the divider.
+   - Review before commit: a command whose answer never arrived (or that restarted the unit) was offered every slot for 48 h and held up the ones behind it; the office now offers one 8 times at most.
+   - Office page: `lpc_ota.py` (AIO_LPC/ota_server) "Commands" page and station card. Test: bench/tests/test_office_cmd.cpp.
+
+35. **Whole-project check for battery drain, stops, loops and unhandled faults** (2026-12-16, user: "check again ... the project as a whole"). In 7.06. Host-tested and built only; not yet run on a unit:
+   - Restart loops had no pause unless the fault was a stack overflow: `fault_guard.h` counts restarts in a row without a normal sleep (RTC_NOINIT); at 4 the unit sleeps 15 min (`deep_rest`, key wake, rain still counted) and tries once per rest. Cleared by a normal sleep, an OTA/SD image change and restarts asked for by keypad or SMS. Test: bench/tests/test_fault_guard.c.
+   - Clock chip dead or with no valid time: restarted for good without sleeping. Now rests (`clock_rest`, rtcRead.ino): 15 min, then 1 h; not while the unit is in use or a slot is open.
+   - No SIM (13 slots) / no registration (10 slots) restarted the ESP32 in the middle of the slot and lost that slot's rain and wind: now `modem_cache_clear()`, no restart.
+   - Flash: 3 mount tries before a format (one failed try erased all records); watchdog off this task during the format; one format per restart.
+   - Backlog: a pointer that cannot be saved stops the backlog for the slot (was: same record again, or no end on a blank line); a failed pointer write keeps the old pointer.
+   - SIM refused by the network: detach/attach at most 3 times a slot.
+   - NOT changed: a day file that exists but cannot be opened is retried every 5 s until the 20-min restart (removing it could delete good records); no back-off in a long no-coverage outage (user to decide); a crash or watchdog in the middle of a slot can still lose that slot's rain.
+
+36. **ESP32 and LPC checked together against the faults of earlier versions** (2026-12-16, user: "from all firmware development cycles ... fix all remaining issues"). Not yet run on a unit:
+   - ESP32: no further change after item 35; all 11 builds OK with no warnings, all host tests pass.
+   - LPC 7.06 (AIO_LPC, details in docs/SYSTEM_DESIGN.md section 9): a card read error deleted the backlog with unsent records in it; an SMS list over 2 KB stopped SMS commands for good (item 22 here, never carried over to the LPC); a flash record that could not be marked was sent up to 15 times a slot; two tasks could use flash at once. CTRL v1.18 unchanged.
+
+37. **Audits by other models** (2026-12-16, user: "audit your design using different models for both the projects", then "fix all the real issues the audits found"). ESP32: both audits finished; every finding checked in the code and fixed in 7.06. Host-tested and built (11 builds, no warnings); not yet run on a unit:
+   - **Record written but its send cut off** (brownout, crash, power cut during the send): after the restart the slot counted as a duplicate and the server never got it. Now a mark in NVS (`live_mark_*`, global_functions.ino) is set before the write and cleared when the record is delivered or queued; the next slot that runs queues a marked record.
+   - **SYSTEM 3 previous-day fill** had no parsing block: whole days filled again with zero rain. Fixed (scheduler.ino). SYSTEM 3 was not in the 7.04/7.05 packages.
+   - **Back exactly at 08:45**: the day before was never filled (its 08:30 record included). The previous-day fill now runs after both branches; the slot's own texts are put back after it.
+   - **File lock busy at the day-file check** lost the slot's record and rain: now 15 s, then the counts go back and the slot is taken again. The keypad log view gives the lock back before its 5 s display (also: line buffer, month check).
+   - **OTA image that hangs and restarts itself** was never given up: restarts nobody asked for now count as trial crashes (3). `fault_guard_asked()` marks the keypad/SMS ones.
+   - **Fault guard**: cleared only just before the sleep itself (a fault in the shutdown steps counts); no second rest after the early one.
+   - **Old backlog pointer** left by a power cut between two deletes: removed when a new backlog starts.
+   - **A web page instead of the server's answer** (operator page, HTTP 200) counted as delivered: not any more, unless it contains Success. KSNDMC servers only (all 761 logged answers say Success); the Bihar and Spatika answers have not been seen, so a page from them still counts as delivered: look at one Bihar answer before widening the rule. Both methods; the same on the LPC.
+   - Tests: bench/tests/test_live_mark.cpp, test_fault_guard.c.
+   - **Second Sonnet audit** (the fixes above and the LPC parts not read before): no regression; real findings fixed: a slot taken again (file lock busy, day file not opening) counted "delivered nothing" at each try, 8 tries gave up a good image on trial (`closed_for_idx`, scheduler.ino), and its rain noise limit and wind average were for one slot even after missed slots (`cap_time_before`); a UCS2 SMS over about 41 characters was cut and could not be read (`sms_copy_body`); an advert with a '#' got an UNKNOWN COMMAND answer (now only office numbers, or with VARSHA in the text).
+   - Not faults: SMS SET_TIME over a rain-day change (the CTRL starts the new day's total at the next slot); the CTRL loader screen waiting for JP1+JP2 to come off (the normal firmware must not start with them on).
+   - LPC: see AIO_LPC/docs/SYSTEM_DESIGN.md section 9. Open there: `$T` (rain total given back to a restarted CTRL) has no check; needs a CTRL release.

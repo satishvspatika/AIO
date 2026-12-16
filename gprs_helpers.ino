@@ -761,6 +761,26 @@ void sync_rtc_from_server_tm(const char *payload, bool force) {
   debugln("[RTC-Sync] ✅ RTC corrected from server time (IST).");
 }
 
+// v7.06: after many slots in a row with no SIM or no network, what the unit remembers about the modem and the
+// SIM is forgotten. It used to restart the ESP32 here, in the middle of the slot: the scheduler had taken the
+// slot's rain and wind from the counters and was still waiting for the modem, so they were lost (one slot's
+// rain every 3 h 15 min with the SIM out). The sleep after the slot restarts the ESP32 and powers the modem off
+// anyway; these are the only things the old restart cleared besides.
+void modem_cache_clear() {
+  apn_str[0] = '\0';
+  carrier[0] = '\0';
+  cached_iccid[0] = '\0';
+  cached_server_ip[0] = '\0';
+  cached_server_domain[0] = '\0';
+  dns_fallback_active = false;
+  apn_saved_this_sim = false;
+  isLTE = false;
+  last_successful_cnmp = 38;
+  gprs_2g_slots_count = 0;
+  last_http_ok = false;
+  last_http_ok_slot = -1;
+}
+
 void start_gprs() {
   bool sim_ready = false;
   
@@ -881,11 +901,10 @@ void start_gprs() {
     // v5.50: Threshold raised from 6 (1.5h) to 13 (3h15m).
     if (diag_consecutive_sim_fails >= 13) {
       debugf1("[SIM] PERSISTENT ERROR for %d consecutive slots (~3h15m). "
-              "Final resort: ESP32 SOFTWARE RESTART...\n",
+              "Modem starts from scratch next slot.\n",
               diag_consecutive_sim_fails);
-      diag_consecutive_sim_fails = 0; // Prevent infinite persistent restart loop
-      vTaskDelay(1000 / portTICK_PERIOD_MS);
-      ESP.restart();
+      diag_consecutive_sim_fails = 0;
+      modem_cache_clear(); // v7.06: no restart here
     }
     gprs_mode = eGprsSignalForStoringOnly;
   } else {

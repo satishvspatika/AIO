@@ -111,6 +111,8 @@ void scheduler(void *pvParameters) {
     int last_sampleNo = 0;
     uint32_t captured_rf = 0, captured_wind = 0;
     uint32_t cap_slot_unix = 0; // v7.02: this slot's time, for slots_since_capture
+    static int closed_for_idx = -1; // v7.06: the slot whose entry already closed the books on the one before
+    uint32_t cap_time_before = 0;   // v7.06: note_capture value to put back when the slot is taken again
     int cap_slots = 1;
     uint16_t curr_rf_raw = 0, rf_raw_delta = 0;
     char content_buf[256] = "";
@@ -207,6 +209,10 @@ void scheduler(void *pvParameters) {
       // critical section: ota_confirm_step() reads flash, which must never happen with
       // interrupts off (it tripped the interrupt watchdog on every boot of an OTA image).
       // v6.61: nor are slots stopped by SMS (VARSHA STOP): sending nothing is what was asked for
+      // v7.06: once a slot. A slot taken again (file lock busy, day file not opening) counted one more
+      // "delivered nothing" at each try: 8 tries gave up a good image on trial
+      if (closed_for_idx != current_sample_idx) {
+      closed_for_idx = current_sample_idx;
       gprs_bat_slot_close(heal_slot_delivered); // v7.03: did a battery try slot deliver?
       if (heal_slot_delivered || low_bat_mode_active || live_post_muted) {
         heal_undelivered_slots = 0;
@@ -215,6 +221,7 @@ void scheduler(void *pvParameters) {
       }
       ota_confirm_step(); // v6.56: confirms (or rolls back) a new image on trial
       heal_slot_delivered = false;
+      }
 
       // v6.88: FS Collision Guard - Wait if OTA is writing to SPIFFS
       if (ota_writing_active) {
@@ -382,6 +389,7 @@ void scheduler(void *pvParameters) {
       }
 #endif
 
+      cap_time_before = RTC_SLOW_MEM[U_KEEP_CAP_TIME]; // v7.06
       note_capture(cap_slot_unix); // v7.02
 
       {
@@ -934,11 +942,32 @@ void scheduler(void *pvParameters) {
       //                        debugln();debug("SPIFFS file is ");
       //                        debugln(cur_file);
 
+      // v7.06: a record written just before a restart, its send cut off, goes to the backlog first
+      live_mark_recover(met_day_key(rf_cls_yy, rf_cls_mm, rf_cls_dd), sampleNo);
+
       curFileExists = false;
-      if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(5000)) == pdTRUE) {
-        curFileExists = SPIFFS.exists(cur_file);
-        xSemaphoreGive(fsMutex);
+      if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(15000)) != pdTRUE) {
+        // v7.06: the file used to count as missing here, then was found by the check for a new file below:
+        // neither part ran, and the slot's record and rain were lost. As for a file that can't be opened:
+        // the counts go back and the slot is taken again.
+        debugln("[SCHED] [ERR] fsMutex busy 15 s: the slot is tried again.");
+#if (SYSTEM == 0) || (SYSTEM == 2) || (SYSTEM == 3)
+        last_sched_rf_pulses_32 -= captured_rf;
+#endif
+#if (SYSTEM == 1) || (SYSTEM == 2) || (SYSTEM == 3)
+        portENTER_CRITICAL(&windMux);
+        last_sched_wind_pulses_32 -= captured_wind;
+        portEXIT_CRITICAL(&windMux);
+#endif
+        note_capture(cap_time_before); // so the retry spreads the counts over the same slots
+        vTaskDelay(5000 / portTICK_PERIOD_MS);
+        portENTER_CRITICAL(&syncMux);
+        schedulerBusy = false;
+        portEXIT_CRITICAL(&syncMux);
+        continue;
       }
+      curFileExists = SPIFFS.exists(cur_file);
+      xSemaphoreGive(fsMutex);
 
       if (curFileExists) {
 
@@ -1000,6 +1029,7 @@ void scheduler(void *pvParameters) {
           last_sched_wind_pulses_32 -= captured_wind;
           portEXIT_CRITICAL(&windMux);
 #endif
+          note_capture(cap_time_before); // v7.06: the retry spreads them over the same slots
           vTaskDelay(5000 /
                      portTICK_PERIOD_MS); // v5.66: Wait longer if contention
           portENTER_CRITICAL(&syncMux);
@@ -1400,6 +1430,10 @@ void scheduler(void *pvParameters) {
         if (fs_locked) {
           xSemaphoreGive(fsMutex);
           fs_locked = false;
+        }
+
+        if (data_writing_initiated == 1 && !skip_primary_http && !live_post_muted) {
+          live_mark_set(met_day_key(rf_cls_yy, rf_cls_mm, rf_cls_dd), sampleNo); // v7.06
         }
 
         if ((sampleNo - last_sampleNo > 1) || skip_primary_http) {
@@ -1933,6 +1967,9 @@ void scheduler(void *pvParameters) {
         debugln("********** CREATING NEW FILE .. DEVICE STARTED AFTER A FEW "
                 "DAYS  ***********");
         debugln();
+        if (data_writing_initiated == 1 && !skip_primary_http && !live_post_muted) {
+          live_mark_set(met_day_key(rf_cls_yy, rf_cls_mm, rf_cls_dd), sampleNo); // v7.06
+        }
         File file1;
         // v5.75 FIX: [M-01] ABBA Deadlock / Double-Take Fix
         // fsMutex is already held by the outer loop (Line 1230).
@@ -2341,6 +2378,24 @@ void scheduler(void *pvParameters) {
             // REVISIT : TO INCLUDE LAST N DAYS OF rf_close_date file ??
             //
 
+        } // v7.06: end of "first record of the day / started mid-day". The previous days' gaps are now
+          // filled after both: a unit that came back exactly at 08:45 never filled the day before (its
+          // 08:30 closing record included), as from 09:00 on today's file exists.
+
+        // This slot's own texts, put back after the fill (it writes its records in the same buffers)
+        char own_record[sizeof(append_text)], own_ftp[sizeof(ftpappend_text)];
+        char own_cum[sizeof(cum_rf)], own_ftpcum[sizeof(ftpcum_rf)];
+        const int own_day = temp_day, own_month = temp_month, own_year = temp_year;
+        memcpy(own_record, append_text, sizeof(own_record));
+        memcpy(own_ftp, ftpappend_text, sizeof(own_ftp));
+        memcpy(own_cum, cum_rf, sizeof(own_cum));
+        memcpy(own_ftpcum, ftpcum_rf, sizeof(own_ftpcum));
+        if (file1) file1.close();
+        if (fs_locked) {
+          xSemaphoreGive(fsMutex);
+          fs_locked = false;
+        }
+        {
 #if FILLGAP == 1
           previous_rfclose_day = rf_cls_dd;
           previous_rfclose_month = rf_cls_mm;
@@ -2463,7 +2518,7 @@ void scheduler(void *pvParameters) {
               // 00,2024-05-21,08:45,0000.0,000.0,000.0,00.00,000,-111,00.0 :
               // tws : 58+2 = 60 rf,temp,hum,avg_ws,wd
 
-#if SYSTEM == 2
+#if SYSTEM == 2 || SYSTEM == 3 // v7.06: 3 was missing: its whole previous days were filled again with zero rain
               // Robust parsing using commas (append_text uses commas, not
               // semicolons) Fields: sampleNo(0), Date(1), Time(2), RF(3),
               // Temp(4), Hum(5), WS(6), WD(7)
@@ -2751,13 +2806,13 @@ void scheduler(void *pvParameters) {
                          "%02d,%04d-%02d-%02d,%02d:%02d,%s,%s,%s,%s,%s,%07.2f,%04d,%05.2f\r\n",
                          q, temp_year, temp_month, temp_day, temp_hr, temp_min,
                          fill_cum_rf, fill_inst_temp, fill_inst_hum,
-                         fill_avg_wind_speed, fill_inst_wd, pressure,
+                         fill_avg_wind_speed, fill_inst_wd, (pressure >= 700.0f && pressure <= 1150.0f) ? pressure : 911.0f,
                          SIGNAL_STRENGTH_PREV_DAY_GAP, bat_val);
                 snprintf(ftpappend_text, sizeof(ftpappend_text),
                          "%s;%04d-%02d-%02d,%02d:%02d;%s;%s;%s;%s;%s;%07.2f;%04d;%05.2f\r\n",
                          stnId, temp_year, temp_month, temp_day, temp_hr,
                          temp_min, fill_ftpcum_rf, fill_inst_temp,
-                         fill_inst_hum, fill_avg_wind_speed, fill_inst_wd, pressure,
+                         fill_inst_hum, fill_avg_wind_speed, fill_inst_wd, (pressure >= 700.0f && pressure <= 1150.0f) ? pressure : 911.0f,
                          SIGNAL_STRENGTH_PREV_DAY_GAP, bat_val);
 #endif
 
@@ -2813,7 +2868,14 @@ void scheduler(void *pvParameters) {
 
 #endif
 
-        } // matches the brace for 'else' at line 1527
+        } // v7.06: end of the previous days' fill
+        memcpy(append_text, own_record, sizeof(own_record));
+        memcpy(ftpappend_text, own_ftp, sizeof(own_ftp));
+        memcpy(cum_rf, own_cum, sizeof(own_cum));
+        memcpy(ftpcum_rf, own_ftpcum, sizeof(own_ftpcum));
+        temp_day = own_day;
+        temp_month = own_month;
+        temp_year = own_year;
       }   // matches the brace for 'else' at line 1390
 
       if (fs_locked) {

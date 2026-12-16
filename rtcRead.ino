@@ -6,12 +6,35 @@ DateTime now;
 #define RTC_ADDRESS 0x68 // DS1307 I2C address
 int sec, mi, hr, dy, mo, yr;
 
+#include "fault_guard.h"
 int bcdToDec(byte val) { return ((val >> 4) * 10) + (val & 0x0F); }
 
 
 
 bool rtc_ok;
 byte data[7];
+
+// v7.06: the clock chip does not answer, or holds no valid time and the network gave none. Without the time no
+// record can be made and the unit never slept: it restarted every 1.5 to 10 minutes for good, modem powered,
+// until its battery was flat. Now it sleeps (fault_guard.h clock_rest_seconds: 15 min, after 6 of them 1 h) and
+// tries again; the rain count goes on and a key wakes it. Not while somebody is using the unit: a date can be
+// set from the keypad.
+static RTC_DATA_ATTR uint32_t clock_rests = 0;
+static void clock_rest(bool no_answer) {
+  const uint32_t k = key_press_ms;
+  if (wifi_active || ota_writing_active || sd_fw_installing || (k != 0 && millis() - k < 180000UL)) return;
+  // nor while a slot begun before the clock failed is still being recorded or sent (a flag left set: loop()'s
+  // 20-min restart ends it)
+  if (__atomic_load_n(&schedulerBusy, __ATOMIC_ACQUIRE) || __atomic_load_n(&httpInitiated, __ATOMIC_ACQUIRE)) return;
+  const uint32_t secs = clock_rest_seconds(clock_rests, no_answer);
+  if (clock_rests < 1000) clock_rests++;
+  rtc_daily_sync_count = 2; // one try for the network time at the next start (the budget is 3)
+  debugf("[RTC] %s: sleeping %lu s, then trying again.\n", no_answer ? "Clock chip does not answer" : "No valid time",
+         (unsigned long)secs);
+  if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(10000)) != pdTRUE) return; // no file write cut in half
+  deep_rest(secs);
+}
+
 void rtcRead(void *pvParameters) {
 
   esp_task_wdt_add(NULL);
@@ -81,9 +104,8 @@ void rtcRead(void *pvParameters) {
         }
       }
       if (fail_count > 60) {
-        debugln("[RTC] Persistent Hardware Failure! Restarting...");
-        vTaskDelay(1000 / portTICK_PERIOD_MS);
-        ESP.restart();
+        clock_rest(true); // v7.06
+        fail_count = 30;  // somebody is using the unit: look again in half a minute
       }
       vTaskDelay(1000 / portTICK_PERIOD_MS);
       continue;
@@ -125,6 +147,7 @@ void rtcRead(void *pvParameters) {
     } else {
       badReads = 0;
       rtc_daily_sync_count = 0; // Reset sync count on valid RTC read
+      clock_rests = 0;          // v7.06
       rtcReady = true;
       timeSyncRequired = false;
 
@@ -178,13 +201,9 @@ void rtcRead(void *pvParameters) {
           badReads = -1;
           resync_time();
         }
-      } else if (badReads >= 60) {
-        // v6.50 Healer Guard: If invalid RTC data persists (>60 bad reads = ~3 mins) and resync attempts fail/cap,
-        // trigger Healer reboot to recover hardware/modem cleanly.
-        debugln("[RTC] [HEALER] Persistent Invalid RTC data (>60 bad reads). Triggering Healer Reboot...");
-        set_healer_reboot(true);
-        vTaskDelay(1000 / portTICK_PERIOD_MS);
-        ESP.restart();
+      } else if (!__atomic_load_n(&sleep_sequence_active, __ATOMIC_ACQUIRE)) {
+        // v6.50: no valid time and the network gave none. v7.06: rests (was: a restart, over and over)
+        clock_rest(false);
       }
     }
 
