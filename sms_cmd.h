@@ -33,8 +33,21 @@ typedef enum {
     SMS_CMD_STOP,           /* Stop all HTTP sends (junk values): records kept on the card */
     SMS_CMD_RESUME,
     SMS_CMD_ERASE_DATA,     /* ERASE_DATA <station ID>: the ID guards against a message for another unit */
-    SMS_CMD_SET_OTA_SERVER  /* SET_OTA_SERVER <host> [port], or OFF for the built-in one */
+    SMS_CMD_SET_OTA_SERVER, /* SET_OTA_SERVER <host> [port], or OFF for the built-in one */
+    /* ESP32 only, from 7.06 (the LPC answers them as unknown) */
+    SMS_CMD_RESTART,        /* Restart after this slot's commands */
+    SMS_CMD_SET_RF_RES,     /* SET_RF_RES 0.25 | 0.5: records wiped, then a restart */
+    SMS_CMD_SET_SERVER_1,   /* SET_SERVER_1 host=..;port=..[;path=/..][;key=..], or OFF for the built-in one */
+    SMS_CMD_RESEND          /* RESEND <from> [<to>], each YYYYMMDDHHMM: those records are sent once more */
 } sms_cmd_t;
+/* RESEND: the two record times as numbers (202612162230). One time: that record alone. At most 24 hours. */
+bool sms_parse_range(const char *arg, uint64_t *from, uint64_t *to);
+/* "0.25", ".25", "0.5", "0.50": 25 or 50 (hundredths of a mm), 0 for anything else */
+int sms_parse_rf_res(const char *arg);
+/* A stored record ("58,2026-12-16,23:15,...") : its time as a number, 0 if it can't be read */
+uint64_t sms_record_time(const char *line);
+/* A slot filled in without a reading (signal -106, from 7.06): must not be sent as a reading */
+bool sms_record_is_filler(const char *line);
 
 /* "host", "host port" or "host:port" (port 80 if not given) for SET_OTA_SERVER. *off for "OFF" or
  * "DEFAULT": back to the address built in. The host is letters, digits, dots and hyphens with a dot. */
@@ -62,6 +75,9 @@ bool sms_parse_station_id(const char *arg, int digits, char *out, size_t out_siz
 /* "host=rtdas.x.net;port=80;path=/a/b;key=abc" (any order, port 1-65535, host and path needed).
  * "OFF" or "NONE": clears server 2 (host empty). */
 bool sms_parse_server2(const char *arg, char *host, size_t host_size, uint16_t *port,
+                       char *path, size_t path_size, char *key, size_t key_size, bool *off);
+/* The same for SET_SERVER_1: the path may be left out (path empty: as it is in the firmware) */
+bool sms_parse_server1(const char *arg, char *host, size_t host_size, uint16_t *port,
                        char *path, size_t path_size, char *key, size_t key_size, bool *off);
 
 /* A payload with its key replaced: "&key=..." (form) or "\"ApiKey\":\"...\"" (JSON). False (out

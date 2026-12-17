@@ -5,9 +5,10 @@
 //   VARSHA <CMD> [value]   (any case, '=' optional), or the older #CMD[=value]
 //
 //   anyone : GET_STATUS, GET_GPS, GET_CONFIG
-//   office : SET_TIME YYYYMMDDHHMMSS, SET_STN_ID <id>, SET_SERVER_2 host=..;port=..;path=/..;key=.. | OFF,
+//   office : SET_TIME YYYYMMDDHHMMSS, SET_STN_ID <id>, SET_SERVER_1 (path, key may be left out) and SET_SERVER_2 host=..;port=..;path=/..;key=.. | OFF,
 //            SET_SERVER_MODE 0|1|2, SET_OTA_SERVER <host> [port] | OFF, ADD_NUM / DEL_NUM <number>,
-//            GET_NUM, STOP / RESUME, ERASE_DATA <this unit's ID>
+//            GET_NUM, STOP / RESUME, ERASE_DATA <this unit's ID>, RESTART, SET_RF_RES 0.25|0.5,
+//            RESEND <from> [<to>] (YYYYMMDDHHMM: records up to 24 hours apart are sent once more)
 //
 // The text handling is the LPC's own sms_cmd.c (same file). Here: reading the SIM, who may do what,
 // and what each command does on this unit. Every reply goes to the sender and starts "STN <id>".
@@ -240,9 +241,343 @@ static int sms_split_inbox(const char *list, bool complete) {
   return n;
 }
 
+// ---------------------------------------------------------------- the commands that change something
+// v7.06: the stored records from one time to another go to the backlog, character for character as they were sent.
+// The server may have them already (it then gets the same record twice). Slots filled in without a reading are left
+// out: their zeros were never sent. Returns how many were queued, -1 = flash busy, -2 = no room in the backlog. Caller: GPRS task.
+static int resend_range(uint64_t from, uint64_t to, int *skipped, int *failed) {
+  *skipped = *failed = 0;
+  if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(15000)) != pdTRUE) return -1;
+  size_t waiting = 0;
+  File u = SPIFFS.open("/unsent.txt", FILE_READ);
+  if (u) {
+    waiting = u.size();
+    u.close();
+  }
+  if (waiting + 97u * record_length > (size_t)BACKLOG_MAX_RECORDS * record_length) {   // would push the oldest out
+    xSemaphoreGive(fsMutex);
+    return -2;
+  }
+  // The rain day's file holds 08:45 to 08:30 and has the closing date: from's own date, and the two days after
+  int y = (int)(from / 100000000u), m = (int)(from / 1000000u % 100u), d = (int)(from / 10000u % 100u);
+  int queued = 0;
+  for (int day = 0; day < 3; day++, next_date(&d, &m, &y)) {
+    char path[40], line[128];
+    snprintf(path, sizeof(path), "/%s_%04d%02d%02d.txt", station_name, y, m, d);
+    File f = SPIFFS.open(path, FILE_READ);
+    if (!f) continue;
+    while (f.available()) {
+      esp_task_wdt_reset();
+      const int l = f.readBytesUntil('\n', line, sizeof(line) - 3);
+      line[l] = '\0';
+      const uint64_t t = sms_record_time(line);
+      if (t < from || t > to) continue;        // also one that can't be read (0)
+      if (sms_record_is_filler(line)) {
+        (*skipped)++;
+        continue;
+      }
+      trim_whitespace(line);
+      strcat(line, "\r\n");
+      if (backlog_append_locked(line)) queued++;
+      else (*failed)++;
+      vTaskDelay(1);
+    }
+    f.close();
+  }
+  xSemaphoreGive(fsMutex);
+  return queued;
+}
+
+// v7.06: one place for both ways in: an SMS from an office number (sms_run) and a signed command from the
+// office page (ota_esp.ino, through remote_change_run). What happened goes to out ("STN <id> ..."). True: done, or it
+// was so already.
+static bool cmd_change(sms_cmd_t cmd, const char *arg, char *out, size_t osz) {
+  const char *stn = sms_stn();
+  bool done = false;
+  switch (cmd) {
+  case SMS_CMD_GET_NUM: {
+    char nums[SMS_OFFICE_MAX][11];
+    office_load(nums);
+    int len = snprintf(out, osz, "STN %s OFFICE NUMBERS:", stn);
+    for (int i = 0; i < SMS_OFFICE_MAX && len > 0 && (size_t)len < osz; i++) {
+      if (nums[i][0]) len += snprintf(out + len, osz - len, " %s", nums[i]);
+    }
+    done = true;
+    break;
+  }
+  case SMS_CMD_SET_TIME: {
+    char ts[15];
+    if (sms_parse_time(arg, ts) && sms_set_clock(ts)) {
+      snprintf(out, osz, "STN %s TIME SET %.14s", stn, ts);
+      done = true;
+    } else {
+      snprintf(out, osz, "STN %s TIME NOT SET: use SET_TIME YYYYMMDDHHMMSS", stn);
+    }
+    break;
+  }
+  case SMS_CMD_SET_STN_ID: {
+    // Bihar IDs are 8 digits on its server (stored here as 6 when they fit); others 6
+    const int digits = strstr(UNIT, "BIHAR") ? 8 : 6;
+    char id[12];
+    char old[16];
+    snprintf(old, sizeof(old), "%s", stn);
+    if (!sms_parse_station_id(arg, digits, id, sizeof(id))) {
+      snprintf(out, osz, "STN %s ID NOT SET: 1 to %d digits, not all 0", stn, digits);
+      break;
+    }
+    const long v = atol(id);
+    char store[12];
+    if (v <= 999999L) snprintf(store, sizeof(store), "%06ld", v);
+    else snprintf(store, sizeof(store), "%ld", v);
+    if (atol(old) == v) {
+      snprintf(out, osz, "STN %s ID ALREADY %s", stn, store);
+      done = true;
+      break;
+    }
+    // As from the keypad: the old station's records and backlog are cleared (they would go out
+    // under the new ID)
+    set_station_id(store, true);
+    snprintf(out, osz, "STN %s ID SET: %s -> %s (old records cleared)", store, old, store);
+    done = true;
+    break;
+  }
+  case SMS_CMD_SET_SERVER_1: {   // v7.06: the old server is kept until the new one has stored a record (server1.h)
+    char host[64], path[64], key[15];
+    uint16_t port = 0;
+    bool off = false;
+    if (!sms_parse_server1(arg, host, sizeof(host), &port, path, sizeof(path), key, sizeof(key), &off)) {
+      snprintf(out, osz, "STN %s SERVER 1 NOT SET: host=..;port=..;path=/..;key=.. or OFF", stn);
+      break;
+    }
+    const int r = server1_set(off ? "" : host, port, path, key);
+    const srv1_addr_t *a = srv1_now(&srv1, &srv1_built_in);
+    done = r >= 0;
+    if (r < 0) {
+      snprintf(out, osz, "STN %s SERVER 1 NOT SET: %s", stn, r == -1 ? "flash write failed" : "no server in this unit");
+    } else if (srv1.state == SRV1_TRIAL) {
+      snprintf(out, osz, "STN %s SERVER 1 %s TRIAL %.40s:%s%.30s", stn, r ? "ON" : "ALREADY ON", a->host, a->port, a->path);
+    } else {
+      snprintf(out, osz, "STN %s SERVER 1 %s %.40s:%s%.30s", stn, r ? "SET" : "ALREADY", a->host, a->port, a->path);
+    }
+    break;
+  }
+  case SMS_CMD_SET_SERVER_2: {
+    char host[64], path[64], key[15];
+    uint16_t port = 0;
+    bool off = false;
+    if (!sms_parse_server2(arg, host, sizeof(host), &port, path, sizeof(path), key, sizeof(key), &off)) {
+      snprintf(out, osz, "STN %s SERVER 2 NOT SET: host=..;port=..;path=/..;key=.. or OFF", stn);
+      break;
+    }
+    if (!server2_save(off ? "" : host, port, path, key)) {
+      snprintf(out, osz, "STN %s SERVER 2 NOT SET: flash write failed", stn);
+    } else if (off) {
+      server_mode_save(0);   // nothing to send to
+      snprintf(out, osz, "STN %s SERVER 2 OFF, MODE 0", stn);
+      done = true;
+    } else {
+      snprintf(out, osz, "STN %s SERVER 2 SET %.40s:%u%.40s MODE %d", stn, host, (unsigned)port, path, server_mode);
+      done = true;
+    }
+    break;
+  }
+  case SMS_CMD_SET_SERVER_MODE: {
+    const int mode = (arg[0] >= '0' && arg[0] <= '2' && arg[1] == '\0') ? arg[0] - '0' : -1;
+    if (mode < 0) {
+      snprintf(out, osz, "STN %s MODE NOT SET: 0 server 1, 1 server 2, 2 both", stn);
+    } else if (mode > 0 && !secondaryServer.serverName[0]) {
+      snprintf(out, osz, "STN %s MODE NOT SET: set SERVER_2 first", stn);
+    } else {
+      done = server_mode_save(mode);
+      snprintf(out, osz, done ? "STN %s MODE %d SET" : "STN %s MODE NOT SET (%d): flash write failed",
+               stn, mode);
+    }
+    break;
+  }
+  case SMS_CMD_SET_OTA_SERVER: {
+    char host[44];
+    uint16_t port = 80;
+    bool off = false;
+    if (!sms_parse_ota_server(arg, host, sizeof(host), &port, &off)) {
+      snprintf(out, osz, "STN %s OTA SERVER NOT SET: host [port], or OFF", stn);
+    } else if (!ota_server_set(off ? NULL : host, port)) {
+      snprintf(out, osz, "STN %s OTA SERVER NOT SET: flash write failed", stn);
+    } else {
+      snprintf(out, osz, "STN %s OTA SERVER %s %s:%d", stn, off ? "DEFAULT" : "SET", ota_server_host(), ota_server_port());
+      done = true;
+    }
+    break;
+  }
+  case SMS_CMD_ADD_NUM:
+  case SMS_CMD_DEL_NUM: {
+    char nums[SMS_OFFICE_MAX][11];
+    office_load(nums);
+    char num[11];
+    if (!sms_number_last10(arg, num)) {
+      snprintf(out, osz, "STN %s NUMBER NOT CHANGED: give 10 digits", stn);
+      break;
+    }
+    int at = -1, free_at = -1;
+    for (int i = 0; i < SMS_OFFICE_MAX; i++) {
+      if (nums[i][0] && strcmp(nums[i], num) == 0) at = i;
+      if (!nums[i][0] && free_at < 0) free_at = i;
+    }
+    const bool add = (cmd == SMS_CMD_ADD_NUM);
+    if (add && at >= 0) {
+      snprintf(out, osz, "STN %s %s ALREADY AN OFFICE NUMBER", stn, num);
+      done = true;
+      break;
+    }
+    if (add && free_at < 0) {
+      snprintf(out, osz, "STN %s LIST FULL (%d): DEL_NUM one first", stn, SMS_OFFICE_MAX);
+      break;
+    }
+    if (!add && at < 0) {
+      snprintf(out, osz, "STN %s %s IS NOT IN THE LIST", stn, num);
+      break;
+    }
+    if (!add && office_count(nums) <= 1) {
+      snprintf(out, osz, "STN %s LAST OFFICE NUMBER: ADD_NUM another first", stn);
+      break;
+    }
+    if (add) strcpy(nums[free_at], num);
+    else nums[at][0] = '\0';
+    if (office_save(nums)) {
+      snprintf(out, osz, "STN %s %s %s, %d OFFICE NUMBERS", stn, num, add ? "ADDED" : "REMOVED", office_count(nums));
+      done = true;
+    } else {
+      snprintf(out, osz, "STN %s %s NOT %s: flash write failed", stn, num, add ? "ADDED" : "REMOVED");
+    }
+    break;
+  }
+  case SMS_CMD_ERASE_DATA: {
+    // The ID must be this unit's (leading zeros ignored), so a message meant for another unit can't
+    char id[12] = "";
+    if (!sms_parse_station_id(arg, 8, id, sizeof(id)) || atol(id) != atol(stn)) {
+      snprintf(out, osz, "STN %s NOT ERASED: send VARSHA ERASE_DATA %s (this unit's ID)", stn, stn);
+      break;
+    }
+    snprintf(out, osz, "STN %s ERASING ALL DATA (records, backlog). The unit restarts", stn);
+    force_delete_data = true;   // done by the GPRS task after this slot's commands (the answer goes first)
+    done = true;
+    break;
+  }
+  case SMS_CMD_RESTART:   // v7.06
+    snprintf(out, osz, "STN %s RESTARTING", stn);
+    force_restart = true;       // by the GPRS task after this slot's commands (the answer goes first)
+    done = true;
+    break;
+  case SMS_CMD_SET_RF_RES: {   // v7.06: as on the keypad: records in the old resolution are wiped, then a restart
+#if SYSTEM == 1
+    snprintf(out, osz, "STN %s NO RAIN GAUGE ON THIS UNIT", stn);
+#else
+    const int res = sms_parse_rf_res(arg);
+    if (res == 0) {
+      snprintf(out, osz, "STN %s RAIN RESOLUTION NOT SET: 0.25 or 0.5", stn);
+      break;
+    }
+    const float v = res / 100.0f;
+    if (fabsf(RF_RESOLUTION - v) < 0.01f) {
+      snprintf(out, osz, "STN %s RAIN RESOLUTION ALREADY %.2f", stn, v);
+      done = true;
+      break;
+    }
+    bool ok = false;
+    if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(10000)) == pdTRUE) {
+      File f = SPIFFS.open("/rf_res.txt", FILE_WRITE);
+      if (f) {
+        f.print(v, 2);
+        f.close();
+      }
+      xSemaphoreGive(fsMutex);
+    }
+    Preferences p;
+    if (p.begin("sys-config", false)) {
+      ok = p.putFloat("rf_res", v) > 0;   // this one is read first at boot: without it the old value would come back
+      p.end();
+    } else {
+      ok = false;
+    }
+    if (!ok) {
+      snprintf(out, osz, "STN %s RAIN RESOLUTION NOT SET: flash write failed", stn);
+      break;
+    }
+    snprintf(out, osz, "STN %s RAIN RESOLUTION %.2f -> %.2f (old records cleared). The unit restarts", stn, RF_RESOLUTION, v);
+    RF_RESOLUTION = v;          // now, not at the restart: a second one in the same slot (0.25, then 0.5) was answered
+                                // "ALREADY 0.50" against the old value, and the unit came back at 0.25
+    force_delete_data = true;   // the wipe and restart of ERASE_DATA
+    done = true;
+#endif
+    break;
+  }
+  case SMS_CMD_RESEND: {   // v7.06
+    uint64_t from = 0, to = 0;
+    int skipped = 0, failed = 0;
+    if (!sms_parse_range(arg, &from, &to)) {
+      snprintf(out, osz, "STN %s NOT SENT AGAIN: use RESEND YYYYMMDDHHMM YYYYMMDDHHMM, at most 24 hours", stn);
+      break;
+    }
+    const int n = resend_range(from, to, &skipped, &failed);
+    if (n < 0) {
+      snprintf(out, osz, "STN %s NOT SENT AGAIN: %s", stn, n == -1 ? "flash busy, send it again" : "too many records waiting already");
+      break;
+    }
+    int l = snprintf(out, osz, n ? "STN %s %d RECORDS TO BE SENT AGAIN" : "STN %s NO RECORDS FOR THAT TIME", stn, n);
+    if (skipped && l < (int)osz) l += snprintf(out + l, osz - l, ", %d WITHOUT A READING LEFT OUT", skipped);
+    if (failed && l < (int)osz) l += snprintf(out + l, osz - l, ", %d NOT QUEUED (flash)", failed);
+    if (n && live_post_muted && l < (int)osz) snprintf(out + l, osz - l, ", WAITING FOR RESUME");
+    done = n > 0 && failed == 0;
+    break;
+  }
+  case SMS_CMD_STOP:
+  case SMS_CMD_RESUME: {
+    const bool stop = (cmd == SMS_CMD_STOP);
+    if (live_post_muted == stop) {
+      snprintf(out, osz, stop ? "STN %s SENDING ALREADY STOPPED" : "STN %s ALREADY SENDING", stn);
+      done = true;
+      break;
+    }
+    live_post_muted = stop;
+    Preferences p;
+    bool ok = p.begin("sys-config", false);
+    if (ok) {
+      ok = p.putBool("muted", stop) > 0;
+      p.end();
+    }
+    done = ok;
+    if (!ok) {
+      snprintf(out, osz, "STN %s NOT CHANGED: flash write failed", stn);
+    } else if (stop) {
+      snprintf(out, osz, "STN %s SENDING STOPPED. Records kept on the unit, SMS still answered. VARSHA RESUME to restart", stn);
+    } else {
+      snprintf(out, osz, "STN %s SENDING RESUMED from the next slot", stn);
+    }
+    break;
+  }
+  default:
+    snprintf(out, osz, "STN %s UNKNOWN COMMAND", stn);
+    break;
+  }
+  return done;
+}
+
+// v7.06: a signed command from the office page, as the text of its SMS without the VARSHA ("SET_SERVER_MODE 2").
+// Its signature is checked by the caller. Only the commands of cmd_change.
+bool remote_change_run(const char *text, char *out, size_t osz) {
+  static char body[224], arg[192];
+  snprintf(body, sizeof(body), "VARSHA %s", text);
+  const sms_cmd_t cmd = sms_cmd_parse(body, arg, sizeof(arg));
+  if (!sms_cmd_needs_office(cmd)) {
+    snprintf(out, osz, "STN %s UNKNOWN COMMAND", sms_stn());
+    return false;
+  }
+  debugf("[CMD] Office: command %d, value '%s'\n", (int)cmd, arg);
+  return cmd_change(cmd, arg, out, osz);
+}
+
 // ---------------------------------------------------------------- one command
 static void sms_run(sms_in_t *m) {
-  static char arg[96];
+  static char arg[192];   // v7.06: was 96: a long SET_SERVER_2 was cut, its key lost
   char *out = s_sms_reply;
   const size_t osz = sizeof(s_sms_reply);
 
@@ -299,171 +634,38 @@ static void sms_run(sms_in_t *m) {
              secondaryServer.serverName[0] ? ":" : "", secondaryServer.serverName[0] ? secondaryServer.Port : "",
              office_count(nums), ota_server_host(), ota_server_port(), live_post_muted ? " SENDING STOPPED" : "");
     break;
-  case SMS_CMD_GET_NUM: {
-    int len = snprintf(out, osz, "STN %s OFFICE NUMBERS:", stn);
-    for (int i = 0; i < SMS_OFFICE_MAX && len > 0 && (size_t)len < osz; i++) {
-      if (nums[i][0]) len += snprintf(out + len, osz - len, " %s", nums[i]);
-    }
-    break;
-  }
   case SMS_CMD_SET_TIME: {
     // Only a fresh one: an SMS can wait hours, and an old time moves the clock back over slots
     // already sent. Aged by the network's clock, not this unit's (which may be what is wrong).
-    char ts[15];
     char net14[16];
     long set_age = 0;
     if (sms_network_ts14(net14) && sms_age_minutes(m->ts, net14, &set_age) && set_age > SMS_SET_TIME_MAX_AGE_MIN) {
       snprintf(out, osz, "STN %s TIME NOT SET: SMS was %ld min old. Send it again", stn, set_age);
-    } else if (sms_parse_time(arg, ts) && sms_set_clock(ts)) {
-      snprintf(out, osz, "STN %s TIME SET %.14s", stn, ts);
     } else {
-      snprintf(out, osz, "STN %s TIME NOT SET: use SET_TIME YYYYMMDDHHMMSS", stn);
+      cmd_change(cmd, arg, out, osz);
     }
     break;
   }
-  case SMS_CMD_SET_STN_ID: {
-    // Bihar IDs are 8 digits on its server (stored here as 6 when they fit); others 6
-    const int digits = strstr(UNIT, "BIHAR") ? 8 : 6;
-    char id[12];
-    char old[16];
-    snprintf(old, sizeof(old), "%s", stn);
-    if (!sms_parse_station_id(arg, digits, id, sizeof(id))) {
-      snprintf(out, osz, "STN %s ID NOT SET: 1 to %d digits, not all 0", stn, digits);
-      break;
-    }
-    const long v = atol(id);
-    char store[12];
-    if (v <= 999999L) snprintf(store, sizeof(store), "%06ld", v);
-    else snprintf(store, sizeof(store), "%ld", v);
-    if (atol(old) == v) {
-      snprintf(out, osz, "STN %s ID ALREADY %s", stn, store);
-      break;
-    }
-    // As from the keypad: the old station's records and backlog are cleared (they would go out
-    // under the new ID)
-    set_station_id(store, true);
-    snprintf(out, osz, "STN %s ID SET: %s -> %s (old records cleared)", store, old, store);
-    break;
-  }
-  case SMS_CMD_SET_SERVER_2: {
-    char host[64], path[64], key[15];
-    uint16_t port = 0;
-    bool off = false;
-    if (!sms_parse_server2(arg, host, sizeof(host), &port, path, sizeof(path), key, sizeof(key), &off)) {
-      snprintf(out, osz, "STN %s SERVER 2 NOT SET: host=..;port=..;path=/..;key=.. or OFF", stn);
-      break;
-    }
-    if (!server2_save(off ? "" : host, port, path, key)) {
-      snprintf(out, osz, "STN %s SERVER 2 NOT SET: flash write failed", stn);
-    } else if (off) {
-      server_mode_save(0);   // nothing to send to
-      snprintf(out, osz, "STN %s SERVER 2 OFF, MODE 0", stn);
-    } else {
-      snprintf(out, osz, "STN %s SERVER 2 SET %.40s:%u%.40s MODE %d", stn, host, (unsigned)port, path, server_mode);
-    }
-    break;
-  }
-  case SMS_CMD_SET_SERVER_MODE: {
-    const int mode = (arg[0] >= '0' && arg[0] <= '2' && arg[1] == '\0') ? arg[0] - '0' : -1;
-    if (mode < 0) {
-      snprintf(out, osz, "STN %s MODE NOT SET: 0 server 1, 1 server 2, 2 both", stn);
-    } else if (mode > 0 && !secondaryServer.serverName[0]) {
-      snprintf(out, osz, "STN %s MODE NOT SET: set SERVER_2 first", stn);
-    } else {
-      snprintf(out, osz, server_mode_save(mode) ? "STN %s MODE %d SET" : "STN %s MODE NOT SET (%d): flash write failed",
-               stn, mode);
-    }
-    break;
-  }
-  case SMS_CMD_SET_OTA_SERVER: {
-    char host[44];
-    uint16_t port = 80;
-    bool off = false;
-    if (!sms_parse_ota_server(arg, host, sizeof(host), &port, &off)) {
-      snprintf(out, osz, "STN %s OTA SERVER NOT SET: host [port], or OFF", stn);
-    } else if (!ota_server_set(off ? NULL : host, port)) {
-      snprintf(out, osz, "STN %s OTA SERVER NOT SET: flash write failed", stn);
-    } else {
-      snprintf(out, osz, "STN %s OTA SERVER %s %s:%d", stn, off ? "DEFAULT" : "SET", ota_server_host(), ota_server_port());
-    }
-    break;
-  }
+  case SMS_CMD_GET_NUM:
+  case SMS_CMD_SET_STN_ID:
+  case SMS_CMD_SET_SERVER_1:
+  case SMS_CMD_SET_SERVER_2:
+  case SMS_CMD_SET_SERVER_MODE:
+  case SMS_CMD_SET_OTA_SERVER:
   case SMS_CMD_ADD_NUM:
-  case SMS_CMD_DEL_NUM: {
-    char num[11];
-    if (!sms_number_last10(arg, num)) {
-      snprintf(out, osz, "STN %s NUMBER NOT CHANGED: give 10 digits", stn);
-      break;
-    }
-    int at = -1, free_at = -1;
-    for (int i = 0; i < SMS_OFFICE_MAX; i++) {
-      if (nums[i][0] && strcmp(nums[i], num) == 0) at = i;
-      if (!nums[i][0] && free_at < 0) free_at = i;
-    }
-    const bool add = (cmd == SMS_CMD_ADD_NUM);
-    if (add && at >= 0) {
-      snprintf(out, osz, "STN %s %s ALREADY AN OFFICE NUMBER", stn, num);
-      break;
-    }
-    if (add && free_at < 0) {
-      snprintf(out, osz, "STN %s LIST FULL (%d): DEL_NUM one first", stn, SMS_OFFICE_MAX);
-      break;
-    }
-    if (!add && at < 0) {
-      snprintf(out, osz, "STN %s %s IS NOT IN THE LIST", stn, num);
-      break;
-    }
-    if (!add && office_count(nums) <= 1) {
-      snprintf(out, osz, "STN %s LAST OFFICE NUMBER: ADD_NUM another first", stn);
-      break;
-    }
-    if (add) strcpy(nums[free_at], num);
-    else nums[at][0] = '\0';
-    if (office_save(nums)) {
-      snprintf(out, osz, "STN %s %s %s, %d OFFICE NUMBERS", stn, num, add ? "ADDED" : "REMOVED", office_count(nums));
-    } else {
-      snprintf(out, osz, "STN %s %s NOT %s: flash write failed", stn, num, add ? "ADDED" : "REMOVED");
-    }
-    break;
-  }
-  case SMS_CMD_ERASE_DATA: {
-    // The ID must be this unit's (leading zeros ignored), so a message meant for another unit can't
-    char id[12] = "";
-    if (!sms_parse_station_id(arg, 8, id, sizeof(id)) || atol(id) != atol(stn)) {
-      snprintf(out, osz, "STN %s NOT ERASED: send VARSHA ERASE_DATA %s (this unit's ID)", stn, stn);
-      break;
-    }
-    snprintf(out, osz, "STN %s ERASING ALL DATA (records, backlog). The unit restarts", stn);
-    sms_reply(m->from, out);
-    force_delete_data = true;   // done by the GPRS task after this slot's commands
-    return;
-  }
+  case SMS_CMD_DEL_NUM:
+  case SMS_CMD_ERASE_DATA:
   case SMS_CMD_STOP:
-  case SMS_CMD_RESUME: {
-    const bool stop = (cmd == SMS_CMD_STOP);
-    if (live_post_muted == stop) {
-      snprintf(out, osz, stop ? "STN %s SENDING ALREADY STOPPED" : "STN %s ALREADY SENDING", stn);
-      break;
-    }
-    live_post_muted = stop;
-    Preferences p;
-    bool ok = p.begin("sys-config", false);
-    if (ok) {
-      ok = p.putBool("muted", stop) > 0;
-      p.end();
-    }
-    if (!ok) {
-      snprintf(out, osz, "STN %s NOT CHANGED: flash write failed", stn);
-    } else if (stop) {
-      snprintf(out, osz, "STN %s SENDING STOPPED. Records kept on the unit, SMS still answered. VARSHA RESUME to restart", stn);
-    } else {
-      snprintf(out, osz, "STN %s SENDING RESUMED from the next slot", stn);
-    }
+  case SMS_CMD_RESUME:
+  case SMS_CMD_RESTART:
+  case SMS_CMD_SET_RF_RES:
+  case SMS_CMD_RESEND:
+    cmd_change(cmd, arg, out, osz);   // v7.06: shared with the office page
     break;
-  }
   default:
-    snprintf(out, osz, "STN %s UNKNOWN COMMAND. VARSHA GET_STATUS GET_GPS GET_CONFIG SET_TIME SET_STN_ID SET_SERVER_2 "
-             "SET_SERVER_MODE SET_OTA_SERVER ADD_NUM DEL_NUM GET_NUM STOP RESUME ERASE_DATA", stn);
+    // v7.06: the whole list was over 160 characters: the modem refused it and this answer never went out
+    snprintf(out, osz, "STN %s UNKNOWN COMMAND. After VARSHA: GET_STATUS GET_GPS GET_CONFIG GET_NUM STOP RESUME RESTART RESEND "
+             "SET_TIME SET_STN_ID SET_RF_RES ERASE_DATA", stn);
     break;
   }
   sms_reply(m->from, out);

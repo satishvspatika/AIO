@@ -143,3 +143,13 @@ Also in 7.04: server answers (3/4) no longer trigger radio resets or the hourly 
    - **Second Sonnet audit** (the fixes above and the LPC parts not read before): no regression; real findings fixed: a slot taken again (file lock busy, day file not opening) counted "delivered nothing" at each try, 8 tries gave up a good image on trial (`closed_for_idx`, scheduler.ino), and its rain noise limit and wind average were for one slot even after missed slots (`cap_time_before`); a UCS2 SMS over about 41 characters was cut and could not be read (`sms_copy_body`); an advert with a '#' got an UNKNOWN COMMAND answer (now only office numbers, or with VARSHA in the text).
    - Not faults: SMS SET_TIME over a rain-day change (the CTRL starts the new day's total at the next slot); the CTRL loader screen waiting for JP1+JP2 to come off (the normal firmware must not start with them on).
    - LPC: see AIO_LPC/docs/SYSTEM_DESIGN.md section 9. The rain total given back to a restarted CTRL (`$T`) is checked on the LPC1768 since 2026-12-16 (no CTRL change). A TWS record goes out without temperature/humidity too (as 0.0; user, 2026-12-16).
+
+38. **Final audit before the release for testing** (2026-12-17, user: "one final audit by going through entire project"). Every ESP32 source read once more. Host-tested (`bench/tests/run_all.sh`, 21 tests) and built (matrix v706c, 11 builds, no warnings); not yet run on a unit:
+   - **A damaged backlog line wrote over the stack** (gprs_http.ino, the old FTP-form parse, all systems): `%[^;]` without a limit into 20 bytes. The pointer does not move past a line that crashes the unit, so it could crash at the same line every slot. Now `%19[^;]`: the line is skipped. Test: bench/tests/test_bad_line.sh (fails on the old code).
+   - **Server 1 on trial**: in a slot with no new record the backlog went to the server that had not stored a record yet. Now to the old one (`server1_use_old`, send_http_data).
+   - **Power-on with a later slot in the day file** (clock put back): the slot's record was never made (scheduler.ino, gap fill condition).
+   - `signature.txt` and `calib.txt`: a damaged, longer file was copied past its buffer (AIO9_5.0.ino, lcdkeypad.ino).
+   - **Two SET_RF_RES in one slot** (0.25, then 0.5): the second was answered "ALREADY 0.50" against the old value and the unit came back at 0.25 (sms_remote.ino; test bench/tests/test_rf_res.sh).
+   - SET_RF_RES answers by the NVS write (what is read first at boot).
+   - The unit's WiFi page: the file search listed nothing, the first file in flash was left out of the lists, and the sensor bus was held while the page was sent.
+   - Left as is: OTA images go over plain HTTP with a CRC only.

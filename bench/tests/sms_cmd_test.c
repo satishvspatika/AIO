@@ -106,6 +106,15 @@ int main(void)
     bool off = true;
     T(sms_parse_server2("host=devhlt.spatika.net;port=8085;path=/tws_gprs;key=abc", host, sizeof(host), &port, path, sizeof(path), key, sizeof(key), &off));
     T(!off && strcmp(host, "devhlt.spatika.net") == 0 && port == 8085 && strcmp(path, "/tws_gprs") == 0 && strcmp(key, "abc") == 0);
+    /* v7.06: server 1: the path may be left out, but not wrong */
+    T(P("VARSHA SET_SERVER_1 host=a.b.in;port=8085", "host=a.b.in;port=8085") == SMS_CMD_SET_SERVER_1 && sms_cmd_needs_office(SMS_CMD_SET_SERVER_1));
+    T(P("VARSHA SET_SERVER_1 OFF", "OFF") == SMS_CMD_SET_SERVER_1);
+    T(sms_parse_server1("host=a.b.in;port=8085", host, sizeof(host), &port, path, sizeof(path), key, sizeof(key), &off) && !off && port == 8085 && !path[0] && !key[0]);
+    T(sms_parse_server1("host=a.b.in;path=/x;key=k", host, sizeof(host), &port, path, sizeof(path), key, sizeof(key), &off) && port == 80 && !strcmp(path, "/x") && !strcmp(key, "k"));
+    T(!sms_parse_server1("host=a.b.in;path=x", host, sizeof(host), &port, path, sizeof(path), key, sizeof(key), &off));
+    T(!sms_parse_server1("port=80", host, sizeof(host), &port, path, sizeof(path), key, sizeof(key), &off));
+    T(sms_parse_server1("OFF", host, sizeof(host), &port, path, sizeof(path), key, sizeof(key), &off) && off);
+    T(!sms_parse_server2("host=a.b.in;port=8085", host, sizeof(host), &port, path, sizeof(path), key, sizeof(key), &off));
     T(sms_parse_server2("path=/x;host=1.2.3.4", host, sizeof(host), &port, path, sizeof(path), key, sizeof(key), &off));
     T(port == 80 && key[0] == '\0' && strcmp(host, "1.2.3.4") == 0);
     T(sms_parse_server2("off", host, sizeof(host), &port, path, sizeof(path), key, sizeof(key), &off) && off && host[0] == '\0');
@@ -205,6 +214,31 @@ int main(void)
         sms_copy_body(small, sizeof(small), "plain text longer than that", 27);
         T(strcmp(small, "plain text longer t") == 0);
         T(sms_has_keyword("hi varsha GET_X") && !sms_has_keyword("Win big! Use code #DIWALI"));
+    }
+
+    {   /* v7.06: RESTART, SET_RF_RES, RESEND */
+        uint64_t a = 0, b = 0;
+        T(P("VARSHA RESTART", "") == SMS_CMD_RESTART && sms_cmd_needs_office(SMS_CMD_RESTART));
+        T(P("varsha set_rf_res=0.5", "0.5") == SMS_CMD_SET_RF_RES && sms_cmd_needs_office(SMS_CMD_SET_RF_RES));
+        T(P("VARSHA RESEND 202612162230 202612162245", "202612162230 202612162245") == SMS_CMD_RESEND);
+        T(sms_cmd_needs_office(SMS_CMD_RESEND));
+        T(sms_parse_rf_res("0.25") == 25 && sms_parse_rf_res("0.5") == 50 && sms_parse_rf_res(".50") == 50);
+        T(!sms_parse_rf_res("") && !sms_parse_rf_res("0.2") && !sms_parse_rf_res("5") && !sms_parse_rf_res("0.5x"));
+        T(sms_parse_range("202612162230", &a, &b) && a == 202612162230ULL && b == a);
+        T(sms_parse_range("202612162230 202612162245", &a, &b) && b == 202612162245ULL);
+        T(sms_parse_range("202612312300-202701010000", &a, &b));          /* over the new year */
+        T(sms_parse_range("202612160845 202612170844", &a, &b));          /* 24 h less a minute */
+        T(!sms_parse_range("202612160845 202612170845", &a, &b));         /* 24 h and over */
+        T(!sms_parse_range("202612162245 202612162230", &a, &b));         /* backwards */
+        T(!sms_parse_range("", &a, &b) && !sms_parse_range("20261216", &a, &b));
+        T(!sms_parse_range("202613162230", &a, &b) && !sms_parse_range("202612162230 2026", &a, &b));
+        T(!sms_parse_range("202612162230202612162245", &a, &b) && !sms_parse_range("202612162230x", &a, &b));
+        T(!sms_parse_range("202612162230 202612162245 1", &a, &b));
+        T(sms_record_time("58,2026-12-16,23:15,000.00,002.00,-081,04.09\r") == 202612162315ULL);
+        T(sms_record_time("58,2026-12-16,23:15") == 0 && sms_record_time("") == 0 && sms_record_time("garbage,xx") == 0);
+        T(sms_record_is_filler("00,2026-12-17,08:45,000.00,000.00,-106,04.08"));
+        T(!sms_record_is_filler("07,2026-12-17,10:30,000.00,000.00,-103,04.08"));   /* a dry reading with no signal */
+        T(!sms_record_is_filler("07,2026-12-17,10:30,000.00,000.00,-104,04.08") && !sms_record_is_filler(""));
     }
 
     printf(s_fail ? "FAILED: %d\n" : "ALL PASS\n", s_fail);

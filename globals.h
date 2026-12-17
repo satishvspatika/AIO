@@ -53,6 +53,8 @@
 #include <MD5Builder.h>
 #include <Preferences.h>
 #include <RTClib.h>
+#include "safe_rtc.h" // v7.06
+#include "server1.h"  // v7.06
 #include <SD.h>
 #include <SPIFFS.h>
 #include <Update.h>
@@ -140,6 +142,12 @@ extern RTC_DATA_ATTR int server_mode; // 0: Server 1 Only, 1: Server 2 Only, 2: 
 extern RTC_DATA_ATTR int primary_http_no;
 extern struct http_params secondaryServer;
 void set_station_id(const char* new_id, bool wipe);
+void server1_load();   // v7.06: server1.h
+void server1_use();
+bool server1_save();
+int server1_set(const char *host, uint16_t port, const char *path, const char *key);
+extern srv1_t srv1;
+extern srv1_addr_t srv1_built_in;
 bool server2_save(const char *host, uint16_t port, const char *path, const char *key);
 bool server_mode_save(int mode);
 bool sms_send_text(const char *number, const char *text, unsigned long confirm_ms);
@@ -246,6 +254,7 @@ bool backlog_set_aside(const char *rec, long next_record_pos, long cut_at_fetch)
 #define SIGNAL_STRENGTH_NO_DATA      -103 // No Data marker
 #define SIGNAL_STRENGTH_GAP_FILLED   -104 // Gap filled marker
 #define SIGNAL_STRENGTH_PREV_DAY_GAP -105 // Previous day gap marker
+#define SIGNAL_STRENGTH_NO_RECORD    -106 // v7.06: slot before the day file began (never sent; was -103, as a real reading without signal)
 #define SIGNAL_STRENGTH_MIN_RANGE    -110
 #define SIGNAL_STRENGTH_MAX_RANGE    -50
 
@@ -297,7 +306,7 @@ extern SemaphoreHandle_t serialMutex;
 extern SemaphoreHandle_t modemMutex;
 extern SemaphoreHandle_t fsMutex;
 extern volatile bool gprs_pdp_ready;
-extern RTC_DS1307 rtc;
+extern SafeRTC rtc; // v7.06: sets itself up on first use (safe_rtc.h)
 extern char modem_response_buf[2048]; // v6.0 Zero-Heap GPRS Buffer
 extern char gprs_payload[2048];       // v6.0 Transmission Payload Buffer (Standardized v5.82 (Golden Master))
 extern int gprs_payload_len;
@@ -391,12 +400,16 @@ void fault_guard_asked();                      // v7.06
 bool fault_guard_was_asked();                  // v7.06
 void live_mark_set(uint32_t day, int slot);    // v7.06: the slot's record is written but not yet sent or queued
 void live_mark_clear(int slot);
+bool remote_change_run(const char *text, char *out, size_t osz); // v7.06: a signed command from the office page
 void live_mark_recover(uint32_t day, int slot);
+void slot_done_save();                         // v7.06: before the restart that follows a wipe
+bool slot_done_check(uint32_t ymd, int slot);  // v7.06
 void modem_cache_clear();                      // v7.06 (gprs_helpers.ino)
 extern volatile uint32_t key_press_ms;          // v7.04: last real key press (keypad task)
 extern volatile bool lcd_reassert;             // v7.04: redraw the screen after a cancelled sleep
 extern RTC_DATA_ATTR int rtc_daily_sync_count; // v5.77: Daily sync retry cap
 extern volatile bool force_delete_data;
+extern volatile bool force_restart;            // v7.06
 // v5.87: ota_writing_active deduplicated (defined at line 84)
 extern char hw_tag; // v5.75: Passive hardware/VFS health tag
 extern bool

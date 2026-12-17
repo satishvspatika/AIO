@@ -23,6 +23,7 @@
  */
 
 #include "globals.h"
+#include "sd_search.h"
 // v5.78 BUILD SIGNATURE: 0xDEADBEEF (Hardening Revision A)
 #include <driver/adc.h>
 #include <rom/rtc.h>
@@ -47,6 +48,7 @@ volatile uint32_t key_press_ms = 0; // v7.04: millis() of the last real key pres
 volatile bool lcd_reassert = false; // v7.04: a cancelled sleep may have blanked the screen: the keypad task redraws it
 RTC_DATA_ATTR int rtc_daily_sync_count = 0; // v5.77: Daily sync retry cap
 volatile bool force_delete_data = false;     // VARSHA ERASE_DATA (sms_remote.ino)
+volatile bool force_restart = false;         // v7.06: VARSHA RESTART (sms_remote.ino)
 
 // --- v5.81 DEFINITIVE SYMBOL SEAL ---
 int send_at_cmd_data(char *payload, bool robust);
@@ -64,6 +66,12 @@ static void unit_doc_name(const char *v, char *out, size_t n) {
   snprintf(out, n, "%s", v);
   char *dash = strchr(out, '-');
   if (dash && dash - out >= 4 && dash[-1] == 'E') dash[-1] = '9';
+}
+// v7.06: this firmware is a Bihar one and the last one on the unit was another network's (the names
+// /firmware.doc has held: "-DMC-" KSNDMC, "-GEN-" Spatika, "-BIH-" Bihar). Anything else, an empty or unreadable
+// name included, is not taken for a change.
+static bool changed_to_bihar(const char *now, const char *last) {
+  return strstr(now, "-BIH-") && !strstr(last, "-BIH-") && (strstr(last, "-DMC-") || strstr(last, "-GEN-"));
 }
 char chip_id[13] = "";
 
@@ -196,7 +204,7 @@ SemaphoreHandle_t i2cMutex = NULL;
 SemaphoreHandle_t serialMutex = NULL;
 SemaphoreHandle_t modemMutex = NULL;
 SemaphoreHandle_t fsMutex = NULL;
-RTC_DS1307 rtc;
+SafeRTC rtc; // v7.06: safe_rtc.h
 DRAM_ATTR portMUX_TYPE timerMux2 = portMUX_INITIALIZER_UNLOCKED;
 DRAM_ATTR portMUX_TYPE windMux = portMUX_INITIALIZER_UNLOCKED;
 DRAM_ATTR portMUX_TYPE rtcTimeMux = portMUX_INITIALIZER_UNLOCKED;
@@ -371,7 +379,7 @@ ui_data_t ui_data[FLD_COUNT] = {
     {6, "SEND STATUS", "YES ?", eDisplayOnly},       // 8
     {15, "SEND LAT/LONG", "YES ?", eDisplayOnly},    // 9
     {7, "RF CALIBRATION", "Yes?", eLive},            // 11
-    {25, "RF RESOLUTION", "0.25", eNumeric},         // 12
+    {25, "RF RESOLUTION", "0.50", eNumeric},         // 12 (v7.06: was 0.25; the default is 0.5)
     {11, "DELETE DATA?", "YES?", eNumeric},          // 13
     {12, "COPY TO SDCARD?", "YES?", eDisplayOnly},   // 14
     {32, "SD FW UPDATE", "PRESS SET", eDisplayOnly}, // v7.01
@@ -508,6 +516,11 @@ void setup() {
               debugln("[BOOT] [ERR] lcdkeypadTask creation failed.");
           }
       }
+  } else {
+      // v7.06 (user, 16 Dec 2026: the LCD flickered at the 15-min wake): the pin is set low before its hold from the
+      // sleep is released below. It was left floating until initialize_hw, and the LCD supply could switch on.
+      pinMode(32, OUTPUT);
+      digitalWrite(32, LOW);
   }
   
   // v5.85 P10 CRITICAL: Clear power-saving holds from Deep Sleep
@@ -715,7 +728,10 @@ void setup() {
 
     // v5.60: Time-aware reset for Version Change
     int ver_hr = 10;
-    if (diag_rtc_battery_ok) { DateTime now = rtc.now(); ver_hr = now.hour(); }
+    if (diag_rtc_battery_ok && xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(3000)) == pdTRUE) { // v7.06: with the bus lock
+      DateTime now = rtc.now(); ver_hr = now.hour();
+      xSemaphoreGive(i2cMutex);
+    }
     if (ver_hr >= 0 && ver_hr < 6) { last_valid_temp = 18.0; last_valid_hum = 90.0; }
     else if (ver_hr >= 6 && ver_hr < 12) { last_valid_temp = 21.0; last_valid_hum = 78.0; }
     else if (ver_hr >= 12 && ver_hr < 18) { last_valid_temp = 24.5; last_valid_hum = 69.0; }
@@ -818,7 +834,7 @@ void setup() {
       char sig_buf[48];
       int r = fileTemp1.readBytesUntil('\n', sig_buf, sizeof(sig_buf)-1);
       sig_buf[r] = '\0';
-      strcpy(signature, sig_buf);
+      snprintf(signature, sizeof(signature), "%s", sig_buf); // v7.06: a damaged file could be longer
       sscanf(signature, "%d-%d-%d,%d:%d", &last_recorded_yy, &last_recorded_mm,
              &last_recorded_dd, &last_recorded_hr, &last_recorded_min);
       fileTemp1.close();
@@ -1170,6 +1186,7 @@ void setup() {
     if (s1_p.length() > 0) strncpy(httpSet[primary_http_no].Port, s1_p.c_str(), sizeof(httpSet[primary_http_no].Port)-1);
     if (s1_path.length() > 0) strncpy(httpSet[primary_http_no].Link, s1_path.c_str(), sizeof(httpSet[primary_http_no].Link)-1);
     if (s1_k.length() > 0) strncpy(httpSet[primary_http_no].Key, s1_k.c_str(), sizeof(httpSet[primary_http_no].Key)-1);
+    server1_load(); // v7.06: an address set from the office
   }
 
   debugln();
@@ -1216,6 +1233,27 @@ void setup() {
     char unit_doc[32], last_doc[32];
     unit_doc_name(UNIT_VER, unit_doc, sizeof(unit_doc));
     unit_doc_name(last_fw_ver, last_doc, sizeof(last_doc));
+    const bool to_bihar = changed_to_bihar(unit_doc, last_doc);
+    if (to_bihar) {
+      // v7.06 (user, 16 Dec 2026): a unit changed to Bihar TRG starts at 0.5 mm, not at the resolution saved for
+      // its old network, and without its old records: TRG to TRG is not a cross-flash below, so the old
+      // network's unsent records went to the Bihar server. Station ID kept. Before firmware.doc is updated: a
+      // power cut here does it again at the next start. A Bihar update keeps the resolution and the records.
+      debugln("[BOOT] Changed to Bihar: old records wiped, rain resolution back to the default.");
+      backlog_wipe_locked();   // first: what must never reach the Bihar server
+      spiffs_wipe_locked([](const char *p) {
+        return spiffs_keep_identity(p) || !strcmp(p, "/firmware.doc") || !strcmp(p, "/sd_fw_md5.txt") ||
+               !strcmp(p, "/sd_fw_img.txt") || !strcmp(p, "/sd_fw_ver.txt");
+      });
+      RF_RESOLUTION = DEFAULT_RF_RESOLUTION;
+      Preferences rfPrefs;
+      if (rfPrefs.begin("sys-config", false)) {
+        rfPrefs.putFloat("rf_res", RF_RESOLUTION);
+        rfPrefs.end();
+      }
+      File f = SPIFFS.open("/rf_res.txt", FILE_WRITE);
+      if (f) { f.print(RF_RESOLUTION, 2); f.close(); }
+    }
     if (strcmp(unit_doc, last_doc)) {
       debugf("[BOOT] Firmware in SPIFFS: %s\n", last_fw_ver);
       debugf("[BOOT] Current binary: %s\n", UNIT_VER);
@@ -1243,6 +1281,7 @@ void setup() {
               isCrossFlash = false;
           }
       }
+      if (to_bihar) isCrossFlash = true;   // v7.06: the day's total and the counters start at 0 too
 
       if (isCrossFlash) {
           debugln("[OTA] CROSS-FLASH DETECTED (Different config type). Automating factory wipe...");
@@ -1558,7 +1597,9 @@ void initialize_hw() {
   // Keep Watchdog clear during mount operations
   esp_task_wdt_reset();
 
-  if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(I2C_MUTEX_WAIT_TIME)) == pdTRUE) {
+  // v7.06: 3 s (was 0.8 s): on a key wake the LCD start-up holds the bus for over 1 s, and the clock was
+  // then never set up (crash at the next sleep). If it is still busy, the first use sets it up (safe_rtc.h).
+  if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(3000)) == pdTRUE) {
     if (!rtc.begin()) {
       debugln("[BOOT] RTC: HARDWARE FAILED");
       diag_rtc_battery_ok = false;
@@ -1715,16 +1756,23 @@ void initialize_hw() {
   int sd_pins[] = {5, 13};
   uint32_t sd_freqs[] = {4000000, 16000000, 40000000};
   bool found_sd = false;
+  // v7.06: no card fitted: no 15 s search at every wake (sd_search.h)
+  static RTC_DATA_ATTR uint8_t sd_misses = 0, sd_skipped = 0;
+  const int sd_kind = sd_search_kind(esp_reset_reason() == ESP_RST_DEEPSLEEP &&
+                                         esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER,
+                                     sd_misses, &sd_skipped);
+  const int sd_freq_n = (sd_kind == SD_FULL) ? 3 : 1;   // the short look: 4 MHz, one try on each pin
+  const int sd_tries = (sd_kind == SD_FULL) ? 3 : 1;
   
-  for (int p = 0; p < 2; p++) {
+  for (int p = 0; p < 2 && sd_kind != SD_SKIP; p++) {
     int cs_pin = sd_pins[p];
-    for (int f = 0; f < 3; f++) {
+    for (int f = 0; f < sd_freq_n; f++) {
       uint32_t freq = sd_freqs[f];
       SD.end();
       SPI.end();
       SPI.begin(18, 19, 23, cs_pin);
       
-      for (int retry = 1; retry <= 3; retry++) {
+      for (int retry = 1; retry <= sd_tries; retry++) {
         if (SD.begin(cs_pin, SPI, freq)) {
           debugf("[BOOT] SD Card: OK on Pin %d @ %dMHz (Attempt %d)\n", cs_pin, (int)(freq / 1000000), retry);
           found_sd = true;
@@ -1738,8 +1786,10 @@ void initialize_hw() {
     if (found_sd) break;
   }
 
+  if (sd_kind != SD_SKIP) sd_search_result(found_sd, &sd_misses, &sd_skipped);
   if (!found_sd) {
-    debugln("[BOOT] SD Card: FAILED (Check Pin/Card/Socket)");
+    debugln(sd_kind == SD_SKIP ? "[BOOT] SD Card: none fitted, not searched at this wake"
+                               : "[BOOT] SD Card: FAILED (Check Pin/Card/Socket)");
     sd_card_ok = 0;
   }
 
@@ -1890,7 +1940,7 @@ void loop() {
       (__atomic_load_n(&httpInitiated, __ATOMIC_ACQUIRE) == false) && (health_in_progress == false) &&
       (snap_schedulerBusy == false) && (gprs_started == false || sync_mode == eHttpStop) &&
       (pending_manual_status == false) && (pending_manual_gps == false) &&
-      (force_delete_data == false) &&
+      (force_delete_data == false) && (force_restart == false) &&
       (ota_writing_active == false)) {
 
 
@@ -1923,7 +1973,7 @@ void loop() {
     portENTER_CRITICAL(&syncMux);
     bool race_sync_invalid = (sync_mode != eHttpStop && sync_mode != eSMSStop && sync_mode != eExceptionHandled);
     sys_busy = (snap_schedulerBusy || (gprs_started && sync_mode != eHttpStop) || health_in_progress || __atomic_load_n(&httpInitiated, __ATOMIC_ACQUIRE) || 
-                force_delete_data || ota_writing_active || (lcdkeypad_start && !uiIsGhosting) || (wakeup_reason_is == ext0) || 
+                force_delete_data || force_restart || ota_writing_active || (lcdkeypad_start && !uiIsGhosting) || (wakeup_reason_is == ext0) || 
                 wifi_active || race_sync_invalid || 
                 pending_manual_status || pending_manual_gps);
     portEXIT_CRITICAL(&syncMux);
@@ -2033,9 +2083,10 @@ void print_reset_reason(RESET_REASON reason) {
 static void seed_th_by_hour() {
   // v5.60: time-of-day anchors for the temperature/humidity rescue until the sensor gives a reading
   int boot_hr = 10; // Default to mid-morning if RTC fails
-  if (diag_rtc_battery_ok) {
+  if (diag_rtc_battery_ok && xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(3000)) == pdTRUE) { // v7.06: with the bus lock
     DateTime now = rtc.now();
     boot_hr = now.hour();
+    xSemaphoreGive(i2cMutex);
   }
   if (boot_hr >= 0 && boot_hr < 6) { // Night
     last_valid_temp = 18.0; last_valid_hum = 90.0;

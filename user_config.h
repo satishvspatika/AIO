@@ -64,23 +64,22 @@
 #define OTA_DAY_SLOT 17                      // sampleNo of 13:00 (08:45 = 0)
 #define OTA_NIGHT_SLOT 65                    // sampleNo of 01:00
 #define OTA_CHECK_EVERY_SLOT 0               // 1 = bench build: check every slot
-// v7.06 (user, 16/12/2026): commands from the office page (GET STATUS, GET GPS, GET CONFIG, CHECK FOR
-// UPDATE), asked for once every OFFICE_CMD_EVERY slots after the slot's record (ota_esp.ino). None of them
-// changes a setting: those stay with the VARSHA SMS commands, as this link is plain HTTP.
+// v7.06 (user, 16/12/2026): commands from the office page, asked for after the slot's record (ota_esp.ino). Those
+// that change something are signed with SEC_OFFICE_CMD (secrets.h), as this link is plain HTTP.
 #define ENABLE_OFFICE_CMD 1
-#define OFFICE_CMD_EVERY 1                   // 1 = every slot (about 1 KB of data each time)
+#define OFFICE_CMD_EVERY 4                   // once an hour (user, 16 Dec 2026: power). 1 = every slot; about 1 KB each time
 
 #include "secrets.h"
 
 // --- 5. SERVER ENDPOINTS & SECURITY ---
 
 // Bihar TRG Server Selection
-// 0: rtdasbmsk.spatika.net (Govt Server - 164.100.130.199:8085)
+// 0: rtdasbmsk.spatika.net (Govt Server - 115.245.49.114:8085). v7.06: by name first, the address only if the name fails
 // 1: bmskinhs.spatika.net (INHS Server - Port 8085)
 #define BIHAR_SERVER_SELECT 0 // 0: rtdasbmsk.spatika.net (default from v6.56b: works on the Airtel Bihar SIM), 1: bmsknew.spatika.net
 
 #define BIHAR_SERVER1_DOMAIN "rtdasbmsk.spatika.net"
-#define BIHAR_SERVER1_IP     "164.100.130.199"
+#define BIHAR_SERVER1_IP     "115.245.49.114" // v7.06 (user, 16 Dec 2026): the server moved here; the old 164.100.130.199 is not to be used
 #define BIHAR_SERVER1_PORT   "8085"
 #define BIHAR_SERVER1_PATH   "/Home/UpdateTRGData"
 

@@ -326,8 +326,22 @@ void get_registration() {
   // v7.54 FAST-TRACK REGISTRATION CHECK:
   // If the modem was kept awake or reconnected instantly, checking CGREG first
   // saves 4-5 seconds of redundant AT commands.
+  // v7.06: a unit that had fallen back to 2G stayed on it for good: the modem keeps GSM-only (CNMP=13), and
+  // nothing asked for 4G again while 2G worked. Once a day: if the modem is on GSM-only, this slot goes through
+  // the setup below with 4G first; 2G is taken again after the 5th try, as always.
+  static RTC_DATA_ATTR int lte_try_day = -1;
+  bool lte_try = false;
+  if (lte_try_day != current_day) {
+    lte_try_day = current_day;
+    SerialSIT.println("AT+CNMP?");
+    if (waitForResponse("OK", 2000) && strstr(modem_response_buf, "+CNMP: 13") != NULL) {
+      debugln("[GPRS] Modem is on GSM-only: trying 4G once today.");
+      last_successful_cnmp = 38;
+      lte_try = true;
+    }
+  }
   SerialSIT.println("AT+CGREG?");
-  if (!isBSNL && waitForResponse("+CGREG:", 1000)) {
+  if (!lte_try && !isBSNL && waitForResponse("+CGREG:", 1000)) {
     const char* cgregResp = modem_response_buf;
     if (strstr(cgregResp, ",1") != NULL || strstr(cgregResp, ",5") != NULL) {
       debugln(
@@ -684,6 +698,21 @@ void get_registration() {
     gprs_mode = eGprsSignalOk;
     set_sys_status("GPRS REG OK");
     debugln("Registration Successful.");
+    // v7.06: no signal was read before the search (the modem was not on a cell yet): the record went out with
+    // -103 ("no data") although the unit had a good signal. Read once more, now that it is on the network.
+    if (signal_strength == SIGNAL_STRENGTH_MISSING_DATA) {
+      flushSerialSIT();
+      SerialSIT.println("AT+CSQ");
+      if (waitForResponse("OK", 1000)) {
+        const char *q = strstr(modem_response_buf, "+CSQ: ");
+        const int raw = q ? atoi(q + 6) : 99;
+        if (raw > 0 && raw <= 31) {
+          signal_strength = -113 + 2 * raw;
+          signal_lvl = signal_strength;
+          debugf("[GPRS] Signal once registered: %d dBm\n", (int)signal_strength);
+        }
+      }
+    }
     // v5.86: PDP Breather — give the modem 800ms to settle its IP stack after registration
     vTaskDelay(800 / portTICK_PERIOD_MS);
   } else {
@@ -893,6 +922,7 @@ bool sms_send_text(const char *number, const char *text, unsigned long confirm_m
   }
   size_t len = strlen(text);
   while (len > 0 && (text[len - 1] == '\r' || text[len - 1] == '\n')) len--;
+  if (len > 160) len = 160;            // v7.06: one SMS holds 160; the modem refuses a longer one and nothing was sent
   vTaskDelay(50 / portTICK_PERIOD_MS);
   SerialSIT.write((const uint8_t *)text, len);
   vTaskDelay(100 / portTICK_PERIOD_MS); // breather before the transmit surge
@@ -1273,6 +1303,81 @@ void set_station_id(const char* new_id, bool wipe) {
     prefs.putString("station", station_name);
     prefs.end();
     debugf("[CMD] Station ID set to %s%s\n", station_name, wipe ? " (old records cleared)" : "");
+}
+
+// Server 1 (SET_SERVER_1), v7.06: rules in server1.h. Kept in NVS "srv-one".
+srv1_t srv1;
+srv1_addr_t srv1_built_in;   // the firmware's own
+static char srv1_built_in_ip[64];
+
+static void server1_put(const srv1_addr_t *a) {
+    struct http_params *h = &httpSet[primary_http_no];
+    snprintf(h->serverName, sizeof(h->serverName), "%s", a->host);
+    // the firmware's own keeps its numeric address as the second try; a new one is used as given
+    snprintf(h->IP, sizeof(h->IP), "%s", a == &srv1_built_in ? srv1_built_in_ip : a->host);
+    snprintf(h->Link, sizeof(h->Link), "%s", a->path);
+    snprintf(h->Port, sizeof(h->Port), "%s", a->port);
+    snprintf(h->Key, sizeof(h->Key), "%s", a->key);
+}
+
+// At start-up, with the firmware's own server still in httpSet
+void server1_load() {
+    const struct http_params *h = &httpSet[primary_http_no];
+    snprintf(srv1_built_in.host, sizeof(srv1_built_in.host), "%s", h->serverName);
+    snprintf(srv1_built_in.path, sizeof(srv1_built_in.path), "%s", h->Link);
+    snprintf(srv1_built_in.port, sizeof(srv1_built_in.port), "%s", h->Port);
+    snprintf(srv1_built_in.key, sizeof(srv1_built_in.key), "%s", h->Key);
+    snprintf(srv1_built_in_ip, sizeof(srv1_built_in_ip), "%s", h->IP);
+    size_t got = 0;
+    memset(&srv1, 0, sizeof(srv1));
+    Preferences prefs;
+    if (prefs.begin("srv-one", true)) {
+        if (prefs.isKey("v")) got = prefs.getBytes("v", &srv1, sizeof(srv1));
+        prefs.end();
+    }
+    srv1_check(&srv1, got, &srv1_built_in);
+    if (srv1.now.host[0]) {
+        server1_use();
+        debugf("[BOOT] Server 1 from the office: %s:%s%s%s\n", srv1.now.host, srv1.now.port, srv1.now.path,
+               srv1.state == SRV1_TRIAL ? " (on trial)" : "");
+    }
+}
+
+// The server of a slot's first try into httpSet. Only between sends (the GPRS task), never while one is running
+void server1_use() {
+    if (primary_http_no >= 0) server1_put(srv1_now(&srv1, &srv1_built_in));
+}
+static void server1_use_old() { server1_put(srv1_old(&srv1, &srv1_built_in)); }
+
+bool server1_save() {
+    Preferences prefs;
+    if (!prefs.begin("srv-one", false)) return false;
+    const bool ok = prefs.putBytes("v", &srv1, sizeof(srv1)) == sizeof(srv1);
+    prefs.end();
+    return ok;
+}
+
+// host "" = the firmware's own again, at once. 1 set, 0 in use already, -1 flash write failed, -2 no server to change.
+// Used from the next slot on.
+int server1_set(const char *host, uint16_t port, const char *path, const char *key) {
+    if (primary_http_no < 0 || !srv1_built_in.host[0]) return -2;
+    const srv1_t before = srv1;
+    if (!host[0]) {
+        if (!srv1.now.host[0]) return 0;
+        memset(&srv1, 0, sizeof(srv1));
+        srv1.built_in = srv1_hash(&srv1_built_in);
+    } else {
+        srv1_addr_t a;
+        memset(&a, 0, sizeof(a));
+        snprintf(a.host, sizeof(a.host), "%s", host);
+        snprintf(a.path, sizeof(a.path), "%s", path);
+        snprintf(a.port, sizeof(a.port), "%u", (unsigned)(port ? port : 80));
+        snprintf(a.key, sizeof(a.key), "%s", key);
+        if (!srv1_set(&srv1, &a, &srv1_built_in)) return 0;
+    }
+    if (server1_save()) return 1;
+    srv1 = before;
+    return -1;
 }
 
 // Server 2 (SMS SET_SERVER_2). host "" = none. Kept in NVS "srv-1", read at boot.

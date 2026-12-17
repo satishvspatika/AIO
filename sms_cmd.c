@@ -53,6 +53,8 @@ static const cmd_name_t s_names[] = {
     { "SET_STATION_ID",  SMS_CMD_SET_STN_ID },
     { "SET_STN_ID",      SMS_CMD_SET_STN_ID },
     { "STN_ID",          SMS_CMD_SET_STN_ID },
+    { "SET_SERVER_1",    SMS_CMD_SET_SERVER_1 },
+    { "SERVER_1",        SMS_CMD_SET_SERVER_1 },
     { "SET_SERVER_2",    SMS_CMD_SET_SERVER_2 },
     { "SERVER_2",        SMS_CMD_SET_SERVER_2 },
     { "SET_SERVER_MODE", SMS_CMD_SET_SERVER_MODE },
@@ -66,6 +68,9 @@ static const cmd_name_t s_names[] = {
     { "ERASE_DATA",      SMS_CMD_ERASE_DATA },
     { "SET_OTA_SERVER",  SMS_CMD_SET_OTA_SERVER },
     { "OTA_SERVER",      SMS_CMD_SET_OTA_SERVER },
+    { "RESTART",         SMS_CMD_RESTART },
+    { "SET_RF_RES",      SMS_CMD_SET_RF_RES },
+    { "RESEND",          SMS_CMD_RESEND },
 };
 
 /* The command word at p (letters, digits, _), matched whole against the table */
@@ -147,6 +152,7 @@ bool sms_cmd_needs_office(sms_cmd_t cmd)
     switch (cmd) {
     case SMS_CMD_SET_TIME:
     case SMS_CMD_SET_STN_ID:
+    case SMS_CMD_SET_SERVER_1:
     case SMS_CMD_SET_SERVER_2:
     case SMS_CMD_SET_SERVER_MODE:
     case SMS_CMD_ADD_NUM:
@@ -156,10 +162,89 @@ bool sms_cmd_needs_office(sms_cmd_t cmd)
     case SMS_CMD_RESUME:
     case SMS_CMD_ERASE_DATA:
     case SMS_CMD_SET_OTA_SERVER:
+    case SMS_CMD_RESTART:
+    case SMS_CMD_SET_RF_RES:
+    case SMS_CMD_RESEND:
         return true;
     default:
         return false;
     }
+}
+
+int sms_parse_rf_res(const char *arg)
+{
+    if (strcmp(arg, "0.25") == 0 || strcmp(arg, ".25") == 0) {
+        return 25;
+    }
+    if (strcmp(arg, "0.5") == 0 || strcmp(arg, "0.50") == 0 || strcmp(arg, ".5") == 0 || strcmp(arg, ".50") == 0) {
+        return 50;
+    }
+    return 0;
+}
+
+static long days_from_civil(int y, int m, int d);
+
+/* 12 digits YYYYMMDDHHMM at p: the number, and the minutes since a fixed day. 0 if not a time. */
+static uint64_t stamp12(const char *p, long *minutes)
+{
+    uint64_t v = 0;
+    for (int i = 0; i < 12; i++) {
+        if (p[i] < '0' || p[i] > '9') {
+            return 0;
+        }
+        v = v * 10u + (unsigned)(p[i] - '0');
+    }
+    const int yr = (int)(v / 100000000u), mo = (int)(v / 1000000u % 100u), da = (int)(v / 10000u % 100u);
+    const int hr = (int)(v / 100u % 100u), mi = (int)(v % 100u);
+    if (yr < 2024 || yr > 2079 || mo < 1 || mo > 12 || da < 1 || da > 31 || hr > 23 || mi > 59) {
+        return 0;
+    }
+    *minutes = days_from_civil(yr, mo, da) * 1440L + hr * 60 + mi;
+    return v;
+}
+
+bool sms_parse_range(const char *arg, uint64_t *from, uint64_t *to)
+{
+    long m1 = 0, m2 = 0;
+    if (strlen(arg) < 12) {
+        return false;
+    }
+    *from = stamp12(arg, &m1);
+    const char *p = arg + 12;
+    while (is_space(*p) || *p == '-') {
+        p++;
+    }
+    if (*p == '\0') {
+        *to = *from;
+        return *from != 0 && arg[12] == '\0';
+    }
+    if (p == arg + 12 || strlen(p) != 12) {
+        return false;
+    }
+    *to = stamp12(p, &m2);
+    return *from != 0 && *to != 0 && m2 >= m1 && m2 - m1 < 1440;
+}
+
+uint64_t sms_record_time(const char *line)
+{
+    const char *p = strchr(line, ',');
+    char d[13];
+    long m;
+    if (!p || strlen(p) < 18 || p[5] != '-' || p[8] != '-' || p[11] != ',' || p[14] != ':' || p[17] != ',') {
+        return 0;
+    }
+    memcpy(d, p + 1, 4);
+    memcpy(d + 4, p + 6, 2);
+    memcpy(d + 6, p + 9, 2);
+    memcpy(d + 8, p + 12, 2);
+    memcpy(d + 10, p + 15, 2);
+    d[12] = '\0';
+    return stamp12(d, &m);
+}
+
+bool sms_record_is_filler(const char *line)
+{
+    return strstr(line, ",-106,") != NULL;
 }
 
 bool sms_number_last10(const char *number, char out[11])
@@ -250,8 +335,8 @@ static bool field(const char *arg, const char *name, char *out, size_t out_size)
     return true;
 }
 
-bool sms_parse_server2(const char *arg, char *host, size_t host_size, uint16_t *port,
-                       char *path, size_t path_size, char *key, size_t key_size, bool *off)
+static bool parse_server(const char *arg, bool need_path, char *host, size_t host_size, uint16_t *port,
+                         char *path, size_t path_size, char *key, size_t key_size, bool *off)
 {
     *off = false;
     char word[8];
@@ -271,7 +356,9 @@ bool sms_parse_server2(const char *arg, char *host, size_t host_size, uint16_t *
     if (!field(arg, "host=", host, host_size) || host[0] == '\0') {
         return false;
     }
-    if (!field(arg, "path=", path, path_size) || path[0] != '/') {
+    if (!need_path && !find_nocase(arg, "path=")) {
+        path[0] = '\0';
+    } else if (!field(arg, "path=", path, path_size) || path[0] != '/') {
         return false;
     }
     if (field(arg, "port=", port_s, sizeof(port_s)) && port_s[0]) {
@@ -288,6 +375,18 @@ bool sms_parse_server2(const char *arg, char *host, size_t host_size, uint16_t *
         key[0] = '\0';
     }
     return true;
+}
+
+bool sms_parse_server2(const char *arg, char *host, size_t host_size, uint16_t *port,
+                       char *path, size_t path_size, char *key, size_t key_size, bool *off)
+{
+    return parse_server(arg, true, host, host_size, port, path, path_size, key, key_size, off);
+}
+
+bool sms_parse_server1(const char *arg, char *host, size_t host_size, uint16_t *port,
+                       char *path, size_t path_size, char *key, size_t key_size, bool *off)
+{
+    return parse_server(arg, false, host, host_size, port, path, path_size, key, key_size, off);
 }
 
 bool sms_payload_with_key(const char *payload, const char *key, char *out, size_t out_size)

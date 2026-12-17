@@ -432,6 +432,7 @@ void gprs(void *pvParameters) {
       }
 
       // Perform deletion (Matches LCD Factory Reset logic)
+      day_cum_wipe();        // v7.06: as DELETE DATA on the keypad: the day's total starts at 0
       backlog_wipe_locked(); // v7.04
       spiffs_wipe_locked(spiffs_keep_identity); // v7.04: collect, then delete (all of it)
 
@@ -439,7 +440,19 @@ void gprs(void *pvParameters) {
 
       debugln("[CMD] Factory Reset Complete. Restarting...");
       vTaskDelay(3000 / portTICK_PERIOD_MS);
+      slot_done_save();    // v7.06
       fault_guard_asked(); // v7.06: asked for, not a fault
+      ESP.restart();
+    }
+
+    // v7.06: VARSHA RESTART, after this slot's commands (their answers have gone). Not in the middle of a file write,
+    // and not while the slot's send is still waiting.
+    if (force_restart && sync_mode != eHttpBegin) {
+      if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(15000)) != pdTRUE) debugln("[CMD] RESTART: fsMutex busy for 15 s.");
+      debugln("[CMD] RESTART: asked for. Restarting...");
+      vTaskDelay(1000 / portTICK_PERIOD_MS);
+      slot_done_save();
+      fault_guard_asked();
       ESP.restart();
     }
 

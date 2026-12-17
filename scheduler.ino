@@ -175,6 +175,17 @@ void scheduler(void *pvParameters) {
     current_sample_idx =
         (current_sample_idx + (MIDNIGHT_SAMPLE_NO + 1)) % (MAX_SAMPLE_NO + 1);
 
+    // v7.06: back from the restart after a wipe, in a slot that was recorded and sent before it: not again
+    static bool done_checked = false;
+    if (!done_checked) {
+      done_checked = true;
+      if (last_processed_sample_idx < 0 &&
+          slot_done_check((uint32_t)cur_year * 10000u + (uint32_t)cur_month * 100u + (uint32_t)cur_day, current_sample_idx)) {
+        last_processed_sample_idx = current_sample_idx;
+        debugf("[SCHED] Slot %d was recorded before the wipe: not again.\n", current_sample_idx);
+      }
+    }
+
     // Calculate how many minutes we are into the current 15-minute interval
     minutes_into_interval = cur_min % 15;
     is_valid_window = (minutes_into_interval <= 12); // v6.09: Extended window to absorb timer drift
@@ -1349,7 +1360,7 @@ void scheduler(void *pvParameters) {
         debug(":");
         debugln(temp_min);
 
-        if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(5000)) != pdTRUE) {
+        if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(15000)) != pdTRUE) { // v7.06: was 5 s; 15 s as the steps around it
           debugln("[SCHED] Error: SPIFFS Mutex Timeout. Deferring record.");
           data_writing_initiated = 0; // v5.66: Prevent garbage data upload
           portENTER_CRITICAL(&syncMux);
@@ -1436,7 +1447,9 @@ void scheduler(void *pvParameters) {
           live_mark_set(met_day_key(rf_cls_yy, rf_cls_mm, rf_cls_dd), sampleNo); // v7.06
         }
 
-        if ((sampleNo - last_sampleNo > 1) || skip_primary_http) {
+        // v7.06: "&& last_sampleNo < sampleNo": after a power-on with a later slot already in the file (the clock
+        // was put back) the loop below ran no times, and this slot's record was never made
+        if ((sampleNo - last_sampleNo > 1) || (skip_primary_http && last_sampleNo < sampleNo)) {
           debugln("Gap filling for loop started... ");
           for (int q = last_sampleNo + 1; q <= sampleNo; q++) {
             esp_task_wdt_reset(); // v5.73: Pet WDT on every gap iteration (C-03
@@ -2163,11 +2176,11 @@ void scheduler(void *pvParameters) {
                 append_text, sizeof(append_text),
                 "%02d,%04d-%02d-%02d,%02d:%02d,000.00,000.00,%04d,%05.2f\r\n",
                 i, temp_year, temp_month, temp_day, temp_hr, temp_min,
-                SIGNAL_STRENGTH_NO_DATA, bat_val);
+                SIGNAL_STRENGTH_NO_RECORD, bat_val);
             snprintf(ftpappend_text, sizeof(ftpappend_text),
                      "%s;%04d-%02d-%02d,%02d:%02d;00.00;00.00;%04d;%05.2f\r\n",
                      stnId, temp_year, temp_month, temp_day, temp_hr, temp_min,
-                     SIGNAL_STRENGTH_NO_DATA, bat_val);
+                     SIGNAL_STRENGTH_NO_RECORD, bat_val);
 #endif
 
 // TWS
@@ -2176,12 +2189,12 @@ void scheduler(void *pvParameters) {
                      "%02d,%04d-%02d-%02d,%02d:%02d,000.0,000.0,00.0,000,%04d,"
                      "%05.2f\r\n",
                      i, temp_year, temp_month, temp_day, temp_hr, temp_min,
-                     SIGNAL_STRENGTH_NO_DATA, bat_val);
+                     SIGNAL_STRENGTH_NO_RECORD, bat_val);
             snprintf(ftpappend_text, sizeof(ftpappend_text),
                      "%s;%04d-%02d-%02d,%02d:%02d;000.0;000.0;00.0;000;%04d;%"
                      "05.2f\r\n",
                      stnId, temp_year, temp_month, temp_day, temp_hr, temp_min,
-                     SIGNAL_STRENGTH_NO_DATA, bat_val);
+                     SIGNAL_STRENGTH_NO_RECORD, bat_val);
 #endif
 
 // TWS-RF
@@ -2190,24 +2203,24 @@ void scheduler(void *pvParameters) {
                      "%02d,%04d-%02d-%02d,%02d:%02d,000.00,000.0,000.0,00.0,"
                      "000,%04d,%05.2f\r\n",
                      i, temp_year, temp_month, temp_day, temp_hr, temp_min,
-                     SIGNAL_STRENGTH_NO_DATA, bat_val);
+                     SIGNAL_STRENGTH_NO_RECORD, bat_val);
             snprintf(ftpappend_text, sizeof(ftpappend_text),
                      "%s;%04d-%02d-%02d,%02d:%02d;00.00;000.0;000.0;00.0;000;%"
                      "04d;%05.2f\r\n",
                      stnId, temp_year, temp_month, temp_day, temp_hr, temp_min,
-                     SIGNAL_STRENGTH_NO_DATA, bat_val);
+                     SIGNAL_STRENGTH_NO_RECORD, bat_val);
 #endif
 #if SYSTEM == 3
             snprintf(append_text, sizeof(append_text),
                      "%02d,%04d-%02d-%02d,%02d:%02d,000.00,000.0,000.0,00.0,"
                      "000,0000.00,%04d,%05.2f\r\n",
                      i, temp_year, temp_month, temp_day, temp_hr, temp_min,
-                     SIGNAL_STRENGTH_NO_DATA, bat_val);
+                     SIGNAL_STRENGTH_NO_RECORD, bat_val);
             snprintf(ftpappend_text, sizeof(ftpappend_text),
                      "%s;%04d-%02d-%02d,%02d:%02d;00.00;000.0;000.0;00.0;000;0000.00;%"
                      "04d;%05.2f\r\n",
                      stnId, temp_year, temp_month, temp_day, temp_hr, temp_min,
-                     SIGNAL_STRENGTH_NO_DATA, bat_val);
+                     SIGNAL_STRENGTH_NO_RECORD, bat_val);
 #endif
 
             //                                                    len =

@@ -102,7 +102,9 @@ void start_deep_sleep() {
     }
   }
 #else
-  { // v7.04: "wired" (always 1) removed
+  // v7.06: only when the LCD has power: at a 15-min wake it is off, and the message (with its 1 s wait) was still
+  // written to it in every slot
+  if (digitalRead(32) == HIGH) {
     if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(I2C_MUTEX_WAIT_TIME)) ==
         pdTRUE) {
       lcd.clear();
@@ -1674,6 +1676,41 @@ void live_mark_recover(uint32_t day, int slot) {
   if (queued || !found) live_mark_write(0);
 }
 // ---- end of v7.06 live mark
+
+// v7.06: a wipe (ERASE_DATA, DELETE DATA, new resolution) is followed by a restart, and nothing was left to say that
+// this slot was recorded and sent already: it was recorded once more with the counters at 0 and sent, so the server
+// got the slot twice with different rain (seen on a unit, 17 Dec 2026). The slot done is noted in NVS across that
+// restart; used once. Value: clock date * 100 + slot.
+static uint64_t clock_slot_now(int *slot) {
+  portENTER_CRITICAL(&rtcTimeMux);
+  const int hr = current_hour, mi = current_min, d = current_day, mo = current_month, y = current_year;
+  portEXIT_CRITICAL(&rtcTimeMux);
+  *slot = (hr * SAMPLES_PER_HOUR + mi / MINUTES_PER_SAMPLE + MIDNIGHT_SAMPLE_NO + 1) % (MAX_SAMPLE_NO + 1);
+  return (uint64_t)((uint32_t)y * 10000u + (uint32_t)mo * 100u + (uint32_t)d) * 100u + (unsigned)*slot;
+}
+void slot_done_save() {
+  int slot = 0;
+  const uint64_t v = clock_slot_now(&slot);
+  if (slot != last_processed_sample_idx) return;   // not recorded yet: it still has to be
+  Preferences p;
+  if (!p.begin("livemark", false)) return;
+  p.putULong64("done", v);
+  p.end();
+}
+bool slot_done_check(uint32_t ymd, int slot) {
+  uint64_t v = 0;
+  Preferences p;
+  if (p.begin("livemark", true)) {
+    v = p.getULong64("done", 0);
+    p.end();
+  }
+  if (v == 0) return false;
+  if (p.begin("livemark", false)) {
+    p.remove("done");
+    p.end();
+  }
+  return v == (uint64_t)ymd * 100u + (unsigned)slot;
+}
 
 // v7.04: a backlog record the server keeps refusing is moved to /rejected.txt (kept on the unit,
 // readable from the web page's file list) and the pointer goes past it, both under one fsMutex

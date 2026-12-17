@@ -191,8 +191,9 @@ uint16_t readRegister16(uint8_t reg) {
   uint16_t result = 0xFFFF;
   static int failCount = 0;
 
-  // v5.84 Surgical Fix: Reduced timeout to 1000ms to prevent UI stalls
-  if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
+  // v7.06: 3 s (was 1 s; only initHDC() calls this): on a key wake the LCD start-up holds the bus for over
+  // 1 s, and the sensor was then taken as not fitted until the next wake
+  if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(3000)) == pdTRUE) {
     Wire.beginTransmission(HDC_ADDR);
     Wire.write(reg);
     byte err = Wire.endTransmission(false);
@@ -230,7 +231,7 @@ bool initHDC() {
     debugln("[HDC] Init: SUCCESS (HDC1080)");
 
     // Configure HDC1080 for 14-bit Temp & Hum
-    if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(1000)) ==
+    if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(3000)) ==
         pdTRUE) {
       Wire.beginTransmission(HDC_ADDR);
       Wire.write(0x02); // Config register
@@ -254,7 +255,7 @@ bool initHDC() {
     debugln("[HDC] Init: SUCCESS (HDC2022)");
 
     // Configure HDC2022 for 14-bit resolution & manual trigger mode
-    if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(1000)) ==
+    if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(3000)) ==
         pdTRUE) {
       Wire.beginTransmission(HDC_ADDR);
       Wire.write(0x1A); // Measurement Configuration Register

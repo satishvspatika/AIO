@@ -474,7 +474,8 @@ void handleRoot() { // v5.70 STREAMING
                      " <span "
                      "style='font-size:0.6em;color:#28a745;vertical-align:"
                      "middle;'>&#9679; updating</span></div>");
-  if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(I2C_MUTEX_WAIT_TIME)) == pdTRUE) {
+  { // v7.06: no i2cMutex here: only values in memory are shown, and a phone that had gone away held the sensor bus
+    // for up to 10 s
     server.sendContent(
         "<div "
         "style='display:flex;flex-wrap:wrap;justify-content:center;gap:5px;'>");
@@ -538,7 +539,6 @@ void handleRoot() { // v5.70 STREAMING
         "id='live_calib' class='value' style='font-size:0.9em;'>" +
         String(clb_info) + "</div></div>");
     server.sendContent("</div>");
-    xSemaphoreGive(i2cMutex);
   }
 
   // --- SECTION 2: LAST RECORDED ---
@@ -664,19 +664,23 @@ void handleFileList() {
   File file = root.openNextFile();
   int count = 0;
 
+  // v7.06: the search lists the files it finds (it listed none), and the first file in flash is no longer skipped
+  // in the lists below
   if (query.length() > 0) {
     // --- MODE: GLOBAL SEARCH ---
-    html += "<h3>Search Results for '" + query + "'</h3>";
-    html += "</div>";
-    count++;
-  }
-  file.close(); // v5.49 Build 5: FIX LEAK
-  file = root.openNextFile();
-
-  if (count == 0 && query.length() > 0)
-    html += "<p>" + s_nf + "</p>";
-
-  if (year == "") {
+    html += "<h3>" + s_sr + "</h3>";
+    while (file && count < 100) {
+      String fileName = file.name();
+      if (fileName.endsWith(".txt") && fileName.indexOf(query) != -1) {
+        html += "<a href='/viewfile?file=" + fileName + "' class='folder-item'>" + fileName + "</a>";
+        count++;
+      }
+      file.close();
+      file = root.openNextFile();
+    }
+    if (count == 0)
+      html += "<p>" + s_nf + "</p>";
+  } else if (year == "") {
     // --- MODE: YEAR LIST (ROOT) ---
     html += "<h3>" + s_sy + "</h3>";
     bool years[100] = {0}; // 2000-2099 map

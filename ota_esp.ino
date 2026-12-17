@@ -28,6 +28,7 @@
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
 #include <Preferences.h>
+#include "mbedtls/md.h"     // v7.06: signed office commands
 
 #define OTA_PIECE_MAX 4096U             // server allows up to 4096
 #define OTA_PIECE_MIN 1024U             // after failed pieces the size halves down to this
@@ -280,20 +281,20 @@ static void ota_sock_close() {
 }
 
 static bool ota_sock_connect() {
-  SerialSIT.println("AT+NETOPEN?");
-  waitForResponse("OK", 2000);
-  if (strstr(modem_response_buf, "+NETOPEN: 1") == NULL) {
-    SerialSIT.println("AT+NETOPEN");
-    waitForResponseNoFlush("+NETOPEN:", 15000);
-  }
+  if (!tcp_net_open()) return false;   // v7.06 (gprs_http.ino): the wait here matched the question's own answer
   SerialSIT.println("AT+CIPCLOSE=0");
   waitForResponse("OK", 1000);
   char cmd[96];
   snprintf(cmd, sizeof(cmd), "AT+CIPOPEN=0,\"TCP\",\"%s\",%d", ota_server_host(), ota_server_port());
   SerialSIT.println(cmd);
-  ota_sock_open = waitForResponse("+CIPOPEN: 0,0", 20000);
+  ota_sock_open = tcp_open_result(20000); // v7.06: a refused connection is known at once (gprs_http.ino)
   return ota_sock_open;
 }
+
+// v7.06: after an office command or a SEND STATUS the next slots ask for commands too: someone is at work on this
+// station
+#define OFFICE_CMD_FOLLOW 4
+RTC_DATA_ATTR static uint8_t office_cmd_follow = 0;
 
 static int ota_http_get(const char *path, const uint8_t **body, int *status) {
   *status = 0;
@@ -728,7 +729,10 @@ bool ota_keypad_status() {
   const int blen = ota_http_get(path, &body, &status);
   const bool ok = blen >= 4 && status == 200 && strncmp((const char *)body, "OTA ", 4) == 0;
   ota_sock_close();
-  if (ok) office_cmd_misses = 0;   // v7.06: the office can be reached: commands are asked for again
+  if (ok) {
+    office_cmd_misses = 0;                     // v7.06: the office can be reached: commands are asked for again,
+    office_cmd_follow = OFFICE_CMD_FOLLOW;     // and in each of the next slots
+  }
   debugf("[OTA] SEND STATUS: %s (HTTP %d)\n", ok ? "the office answered" : "no answer from the office", status);
   return ok;
 #else
@@ -737,16 +741,26 @@ bool ota_keypad_status() {
 }
 
 // ---------------------------------------------------------------- commands from the office page (v7.06)
-// User, 16/12/2026: the VARSHA GET_ commands from the office page, as SMS is unreliable. Every
-// OFFICE_CMD_EVERY slots, after the slot's record, the unit asks
+// User, 16/12/2026: the VARSHA commands from the office page, as SMS is unreliable. Once an hour (OFFICE_CMD_EVERY
+// slots, spread by station number) and for OFFICE_CMD_FOLLOW slots after a command or a SEND STATUS, after the
+// slot's record, the unit asks
 //   GET /lpc/cmd?id=E<stn>&p=<type>&v=<version>                       ->  "CMD NONE" or "CMD <n> <NAME>"
 // runs it, and gives its answer with the next request, which may bring the next command:
 //   GET /lpc/cmd?id=E<stn>&p=<type>&v=<version>&a=<n>&r=OK|UNKNOWN[&<field>=<value>...]
-// The office gives a command again until it is answered (8 times at most), so a lost answer costs only a repeat: all the
-// commands here are safe to repeat and none changes a setting. An office server from before this answers
+// The office gives a command again until it is answered (8 times at most), so a lost answer costs only a repeat: the
+// commands below are safe to repeat and change no setting. An office server from before this answers
 // 404: no commands. SMS stays as it was.
 //   STATUS  health_append_status()          CONFIG  versions, servers, modes
 //   GPS     a fresh location                UPDATE  the OTA check now (ota_slot_step, same slot)
+//
+// Commands that change something (user, 16/12/2026: all the SMS ones): the link is plain HTTP, so they are signed
+// with a key only the office and the firmware have (SEC_OFFICE_CMD, secrets.h). The unit's question carries a new
+// random number each time (z=); the office signs its command together with it:
+//   "CMD <n> SET <made at> <HMAC-SHA256> <text>"      signed: "AIO9CMD1|<id>|<z>|<n>|<made at>|<text>"
+// so a command made up, altered, for another station or recorded earlier is refused (r=BADSIG). The text is that
+// of the SMS without VARSHA and runs the same code (remote_change_run, sms_remote.ino). Its number is kept in
+// NVS before it runs: given again (the answer was lost, or the unit restarted) it is answered, not run again.
+// Answer: &a=<n>&r=OK|FAIL&g=<HMAC, first 32>&m=<what happened>   signed: "AIO9ANS1|<n>|<made at>|<r>|<m>"
 #define OFFICE_CMD_MAX 4            // commands a slot
 #define OFFICE_CMD_NEEDS_S 180      // not started this close to the next slot boundary
 #define OFFICE_CMD_GPS_NEEDS_S 300  // a location takes up to 1.5 min: left for the next slot if later
@@ -768,12 +782,110 @@ static bool office_cmd_parse(const char *answer, unsigned long *id, char *name, 
   snprintf(name, n, "%s", w);
   return true;
 }
+
+static bool office_can_sign() { return strlen(SEC_OFFICE_CMD) >= 32; }
+
+static bool office_hmac(const char *text, char out[65]) {
+  uint8_t mac[32];
+  out[0] = '\0';
+  if (!office_can_sign() ||
+      mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), (const uint8_t *)SEC_OFFICE_CMD,
+                      strlen(SEC_OFFICE_CMD), (const uint8_t *)text, strlen(text), mac) != 0) {
+    return false;
+  }
+  for (int i = 0; i < 32; i++) snprintf(out + 2 * i, 3, "%02x", mac[i]);
+  return true;
+}
+
+// "CMD <n> SET <made at> <64 hex> <text>", signed for this station and this question. False: not to be run.
+static bool office_set_check(const char *answer, const char *stn, const char *z, unsigned long *at, const char **text) {
+  static char said[320];
+  char sig[65] = "", want[65];
+  unsigned long n = 0;
+  int pos = 0;
+  if (sscanf(answer, "CMD %lu SET %lu %64[0-9a-f] %n", &n, at, sig, &pos) != 3 || pos == 0 || strlen(sig) != 64) {
+    return false;
+  }
+  *text = answer + pos;
+  const int len = snprintf(said, sizeof(said), "AIO9CMD1|%s|%s|%lu|%lu|%s", stn, z, n, *at, *text);
+  if (len <= 0 || len >= (int)sizeof(said) || !office_hmac(said, want)) return false;
+  uint8_t diff = 0;
+  for (int i = 0; i < 64; i++) diff |= (uint8_t)(sig[i] ^ want[i]);
+  return diff == 0;
+}
+
+// Runs a checked command once and puts the answer at the end of path.
+static void office_set_run(unsigned long id, unsigned long at, const char *text, char *path, size_t n) {
+  static char msg[200], said[280];
+  char sig[65];
+  bool ok = false;
+  Preferences p;
+  msg[0] = '\0';
+  if (!p.begin("cmd-cfg", false)) {
+    snprintf(msg, sizeof(msg), "NOT DONE: flash write failed");
+  } else if (p.getULong("n", 0) == id && p.getULong("at", 0) == at) {
+    debugf("[CMD] Office command %lu was done already: answered again.\n", id);
+    ok = p.getBool("ok", false);
+    p.getString("msg", msg, sizeof(msg));
+    p.end();
+  } else {
+    const bool noted = p.putString("msg", "NO RESULT: the unit restarted while doing it") > 0 && p.putBool("ok", false) > 0 &&
+                       p.putULong("at", at) > 0 && p.putULong("n", id) > 0;
+    p.end();
+    if (!noted) {
+      snprintf(msg, sizeof(msg), "NOT DONE: flash write failed");
+    } else {
+      ok = remote_change_run(text, msg, sizeof(msg));
+      if (p.begin("cmd-cfg", false)) {
+        p.putString("msg", msg);
+        p.putBool("ok", ok);
+        p.end();
+      }
+    }
+  }
+  msg[160] = '\0';
+  debugf("[CMD] %s: %s\n", ok ? "Done" : "Not done", msg);
+  snprintf(said, sizeof(said), "AIO9ANS1|%lu|%lu|%s|%s", id, at, ok ? "OK" : "FAIL", msg);
+  office_hmac(said, sig);
+  size_t l = strlen(path);
+  l += snprintf(path + l, n - l, "&a=%lu&r=%s&g=%.32s&m=", id, ok ? "OK" : "FAIL", sig);
+  for (const char *c = msg; *c && l + 4 < n; c++) {
+    if (isalnum((unsigned char)*c) || *c == '.' || *c == '-' || *c == '_') {
+      path[l++] = *c;
+      path[l] = '\0';
+    } else {
+      l += snprintf(path + l, n - l, "%%%02X", (unsigned char)*c);
+    }
+  }
+}
+
+// The start of a question, with a new random number in z
+static void office_cmd_question(char *out, size_t n, const char *stn, char z[17]) {
+  snprintf(z, 17, "%08lx%08lx", (unsigned long)esp_random(), (unsigned long)esp_random());
+  snprintf(out, n, "/lpc/cmd?id=%s&p=%d&v=%s", stn, ota_type(), FIRMWARE_VERSION);
+  if (office_can_sign()) {
+    const size_t l = strlen(out);
+    snprintf(out + l, n - l, "&z=%s", z);
+  }
+}
+
+// Once an hour, the slot by station number (as the update check), and while somebody is at work on this station
+static bool office_cmd_slot(int slot, const char *stn) {
+  if (office_cmd_follow > 0) {
+    office_cmd_follow--;
+    return true;
+  }
+  return (slot + 192 - OTA_DAY_SLOT % 96 - atoi(stn + 1) % 4) % OFFICE_CMD_EVERY == 0;
+}
 // ---- end of v7.06 office command parse
 
 void office_cmd_step(int slot) {
 #if ENABLE_ESP_OTA == 1 && ENABLE_OFFICE_CMD == 1
   office_update_asked = false;
-  if (ota_type() == 0 || slot % OFFICE_CMD_EVERY != 0 || seconds_to_boundary() < OFFICE_CMD_NEEDS_S) return;
+  if (ota_type() == 0 || seconds_to_boundary() < OFFICE_CMD_NEEDS_S) return;
+  char stn[16];
+  ota_station_id(stn, sizeof(stn));
+  if (!office_cmd_slot(slot, stn)) return;
   if (office_cmd_misses >= OFFICE_CMD_QUIET_AFTER) {
     debugln("[CMD] Office not reached lately: not asked until an update check or SEND STATUS gets through.");
     return;
@@ -786,11 +898,9 @@ void office_cmd_step(int slot) {
     debugln("[CMD] Modem busy: office not asked this slot.");
     return;
   }
-  char stn[16], base[64];
-  static char path[760];
-  ota_station_id(stn, sizeof(stn));
-  snprintf(base, sizeof(base), "/lpc/cmd?id=%s&p=%d&v=%s", stn, ota_type(), FIRMWARE_VERSION);
-  snprintf(path, sizeof(path), "%s", base);
+  char z[17], asked_z[17];
+  static char path[760], answer[320];
+  office_cmd_question(path, sizeof(path), stn, z);
   for (int done = 0;; done++) {
     int status = 0;
     const uint8_t *body = NULL;
@@ -803,9 +913,11 @@ void office_cmd_step(int slot) {
       break;
     }
     office_cmd_misses = 0;
-    char answer[48], name[16];
+    char name[16];
     unsigned long id = 0;
-    snprintf(answer, sizeof(answer), "%.*s", blen < 47 ? blen : 47, (const char *)body);
+    const int alen = blen < (int)sizeof(answer) - 1 ? blen : (int)sizeof(answer) - 1;
+    snprintf(answer, sizeof(answer), "%.*s", alen, (const char *)body);
+    answer[strcspn(answer, "\r\n")] = '\0';
     if (status != 200 || !office_cmd_parse(answer, &id, name, sizeof(name))) {
       debugln("[CMD] No command from the office.");
       break;
@@ -816,13 +928,39 @@ void office_cmd_step(int slot) {
       break;
     }
     debugf("[CMD] Office command %lu: %s\n", id, name);
-    snprintf(path, sizeof(path), "%s&a=%lu&r=OK", base, id);
+    office_cmd_follow = OFFICE_CMD_FOLLOW;
+    snprintf(asked_z, sizeof(asked_z), "%s", z);
+    office_cmd_question(path, sizeof(path), stn, z);   // the answer goes with the next question
+    if (strcmp(name, "SET") == 0) {
+      unsigned long at = 0;
+      const char *text = "";
+      if (office_set_check(answer, stn, asked_z, &at, &text)) {
+        // SET_OTA_SERVER: the answer still goes to the office that gave the command; the new one from the end
+        // of this step
+        char host_now[sizeof(ota_srv_host)];
+        snprintf(host_now, sizeof(host_now), "%s", ota_server_host());
+        const int port_now = ota_server_port();
+        office_set_run(id, at, text, path, sizeof(path));
+        snprintf(ota_srv_host, sizeof(ota_srv_host), "%s", host_now);
+        ota_srv_port = port_now;
+      } else {
+        debugln("[CMD] Signature wrong: command refused.");
+        const size_t l = strlen(path);
+        snprintf(path + l, sizeof(path) - l, "&a=%lu&r=BADSIG", id);
+      }
+      continue;
+    }
+    const size_t plen = strlen(path);
+    snprintf(path + plen, sizeof(path) - plen, "&a=%lu&r=OK", id);
     if (strcmp(name, "STATUS") == 0) {
       health_append_status(path, sizeof(path));
     } else if (strcmp(name, "CONFIG") == 0) {
       hd_addf(path, sizeof(path), "img", "%08lX", (unsigned long)running_image_id());
       hd_add(path, sizeof(path), "unit", UNIT);
       hd_addf(path, sizeof(path), "mode", "%d", server_mode);
+      const srv1_addr_t *a1 = srv1_now(&srv1, &srv1_built_in);
+      hd_addf(path, sizeof(path), "s1", "%.38s:%.6s", a1->host, a1->port);
+      hd_addf(path, sizeof(path), "s1t", "%d", (int)srv1.state);   // 0 built-in, 1 on trial, 2 kept, 3 new one given up
       if (secondaryServer.serverName[0]) {
         hd_addf(path, sizeof(path), "s2", "%.38s:%.6s", secondaryServer.serverName, secondaryServer.Port);
       }
@@ -842,10 +980,11 @@ void office_cmd_step(int slot) {
     } else if (strcmp(name, "UPDATE") == 0) {
       office_update_asked = true;                 // ota_slot_step, called next
     } else {
-      snprintf(path, sizeof(path), "%s&a=%lu&r=UNKNOWN", base, id);
+      snprintf(path + plen, sizeof(path) - plen, "&a=%lu&r=UNKNOWN", id);
     }
   }
   ota_sock_close();
+  ota_srv_port = 0;   // read again at the next use: SET_OTA_SERVER may have changed it
   xSemaphoreGive(modemMutex);
 #else
   (void)slot;

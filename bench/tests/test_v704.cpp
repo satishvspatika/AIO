@@ -3,7 +3,7 @@
 // scratch folder:
 //   sed -n '/---- v7.04 backlog answer handling/,/---- end of v7.04 backlog answer handling/p' ../../gprs_http.ino > $T/bk.inc
 //   grep '^#define BACKLOG_STRIKES_MAX' ../../globals.h > $T/bk_def.inc
-//   sed -n '/^static int sms_split_inbox/,/^\/\/ ------.* one command/p' ../../sms_remote.ino > $T/sms.inc
+//   sed -n '/^static int sms_split_inbox/,/^}/p' ../../sms_remote.ino > $T/sms.inc
 //   cc -c ../../sms_cmd.c -o $T/sms_cmd.o; c++ -std=c++17 -Wall -I$T -I../.. test_v704.cpp $T/sms_cmd.o -o $T/t && $T/t
 #include <cstdio>
 #include <cstdint>

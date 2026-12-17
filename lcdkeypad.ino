@@ -188,6 +188,9 @@ void IRAM_ATTR lcdTimer() {
 
 
 // v5.60: Central drawing function - differential to eliminate flicker
+#if USE_NUVOTON_UI == 0
+static bool lcd_cursor_blinking = false; // v7.06: the edit cursor is on
+#endif
 bool draw_current_page() {
   if (sd_ota_lcd_active) {
     return false; // Skip UI drawing while SD firmware update controls LCD
@@ -222,6 +225,7 @@ bool draw_current_page() {
         int mode_snap = sync_mode;
         portEXIT_CRITICAL(&syncMux);
 
+#if USE_NUVOTON_UI == 1
         bool is_pending = (!initial_boot_complete && cur_fld_no == FLD_STATION) ||
                           (pending_manual_status && cur_fld_no == FLD_SEND_STATUS) ||
                           (pending_manual_gps && cur_fld_no == FLD_SEND_GPS) ||
@@ -232,6 +236,11 @@ bool draw_current_page() {
           memset(line1, ' ', 16);
           line1[16] = '\0';
         }
+#else
+        // v7.06 (user, 16 Dec 2026): no blinking here: the second row going blank twice a second looked like a
+        // flickering screen while the unit was sending. The dot at the end of the top row shows it is alive.
+        (void)mode_snap;
+#endif
       }
 
       // --- LCD Heartbeat (Restore Original Bonus) ---
@@ -263,6 +272,10 @@ bool draw_current_page() {
         strcpy(present_bottomRow, line1);
       }
 #else
+      if (lcd_cursor_blinking) { // v7.06: left on after an edit, it went on blinking on every page
+        lcd.noBlink();
+        lcd_cursor_blinking = false;
+      }
       if (strcmp(line0, present_topRow) != 0) {
         lcd.setCursor(0, 0);
         lcd.print(line0);
@@ -317,6 +330,7 @@ bool draw_current_page() {
       lcd.print(line1);
       lcd.setCursor(cur_pos_no, 1);
       lcd.blink();
+      lcd_cursor_blinking = true;
 #endif
       // Invalidate cache for transition back to EditOff
       present_topRow[0] = 0; present_bottomRow[0] = 0;
@@ -583,12 +597,12 @@ void lcdkeypad(void *pvParameters) {
         f8.close();
         strncpy(ui_data[FLD_RF_CALIB].bottomRow, c.c_str(), 16);
         ui_data[FLD_RF_CALIB].bottomRow[16] = '\0';
-        strcpy(calib_text, c.c_str());
+        snprintf(calib_text, sizeof(calib_text), "%s", c.c_str()); // v7.06: a damaged file can hold a longer line
 
         // v5.61: Parse historical calibration data into RTC variables for SMS/Status reports
         int yr, mo, dy;
         char st[8];
-        if (sscanf(calib_text, "%04d-%02d-%02d %s", &yr, &mo, &dy, st) >= 3) {
+        if (sscanf(calib_text, "%04d-%02d-%02d %7s", &yr, &mo, &dy, st) >= 3) {
           calib_year = yr;
           calib_month = mo;
           calib_day = dy;
@@ -1217,6 +1231,7 @@ void lcdkeypad(void *pvParameters) {
                  }
                  debugln("[LCD] Wipe complete. Rebooting...");
                  vTaskDelay(2000 / portTICK_PERIOD_MS);
+                 slot_done_save();    // v7.06
                  fault_guard_asked(); // v7.06: asked for, not a fault
                  ESP.restart();
               } else {
@@ -1265,6 +1280,7 @@ void lcdkeypad(void *pvParameters) {
                     xSemaphoreGive(i2cMutex);
                  }
                  vTaskDelay(2000 / portTICK_PERIOD_MS);
+                 slot_done_save();    // v7.06
                  fault_guard_asked(); // v7.06: asked for, not a fault
                  ESP.restart();
               } else {

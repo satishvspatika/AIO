@@ -12,6 +12,15 @@ static bool body_is_foreign_page(const char *b, const char *host) {
   return strstr(host, "ksndmc.net") && (strstr(b, "<html") || strstr(b, "<HTML") || strstr(b, "<!doctype") || strstr(b, "<!DOCTYPE")) &&
          !strstr(b, "Success") && !strstr(b, "SUCCESS");
 }
+// v7.06: a server set from the office (server1.h): the same check for a page, whatever its name
+static const char *page_check_host() {
+  const char *h = httpSet[http_no].serverName;
+  return srv1.now.host[0] && !strcmp(h, srv1.now.host) ? "ksndmc.net" : h;
+}
+static bool srv1_trial_slot = false; // this slot's record goes to the server on trial first
+static bool srv1_trying = false;     // that try is running
+static bool srv1_tried = false;      // it was made: connected, refused or not answered
+static void server1_first_try();
 static bool secondary_send_active = false;         // v7.04: dual mode, the copy to server 2 is being sent
 // v7.04: the backlog record that the server answered without accepting, and in how many slots (RTC
 // memory: kept over deep sleep; a restart starts the count again, which only costs more tries)
@@ -62,6 +71,22 @@ static int bk_answer_action(int code, bool delivered_this_slot, uint32_t key, ui
 }
 // ---- end of v7.04 backlog answer handling
 static void live_record_not_delivered(const char *why);
+
+// v7.06: this slot's record to the server on trial, once. Not taken: the old server's address is put in place for the
+// rest of the slot (the record's other tries, the backlog), with its key in the record. success_count: 1 or 0.
+static void server1_first_try() {
+  debugf("[SRV1] On trial: %s:%s%s\n", httpSet[http_no].serverName, httpSet[http_no].Port, httpSet[http_no].Link);
+  srv1_trying = srv1_tried = true;
+  success_count = send_at_cmd_data(http_data, false);
+  srv1_trying = false;
+  if (success_count == 1) return;
+  success_count = 0;
+  server1_use_old();
+  httpPostRequest[0] = '\0'; // built again from httpSet if the modem's own HTTP is used
+  static char with_key[sizeof(http_data)];
+  if (sms_payload_with_key(http_data, httpSet[http_no].Key, with_key, sizeof(with_key))) strcpy(http_data, with_key);
+  debugf("[SRV1] Not taken (%s): the record goes to %s now.\n", diag_http_fail_reason, httpSet[http_no].serverName);
+}
 
 void prepare_data_and_send() {
 
@@ -197,7 +222,7 @@ void prepare_data_and_send() {
                    &temp_min, &temp_instrf, &temp_crf, &temp_sig, &temp_bat);
   if (res < 10) {
     char dummyStn[20];
-    res = sscanf(charArray, "%[^;];%04d-%02d-%02d,%02d:%02d;%f;%f;%d;%f",
+    res = sscanf(charArray, "%19[^;];%04d-%02d-%02d,%02d:%02d;%f;%f;%d;%f",
                  dummyStn, &temp_year, &temp_month, &temp_day, &temp_hr,
                  &temp_min, &temp_instrf, &temp_crf, &temp_sig, &temp_bat);
     if (res >= 9) {
@@ -219,7 +244,7 @@ void prepare_data_and_send() {
   if (res < 12) {
     // Try FTP Fallback Format (12 fields, semicolon separated)
     char dummyStn[20];
-    res = sscanf(charArray, "%[^;];%04d-%02d-%02d,%02d:%02d;%f;%f;%f;%d;%d;%f",
+    res = sscanf(charArray, "%19[^;];%04d-%02d-%02d,%02d:%02d;%f;%f;%f;%d;%d;%f",
                  dummyStn, &temp_year, &temp_month, &temp_day, &temp_hr,
                  &temp_min, &temp_temp, &temp_hum, &temp_avg_ws, &temp_dir,
                  &temp_sig, &temp_bat);
@@ -244,7 +269,7 @@ void prepare_data_and_send() {
     // Try FTP Fallback Format (13 fields, semicolon separated)
     char dummyStn[20];
     res =
-        sscanf(charArray, "%[^;];%04d-%02d-%02d,%02d:%02d;%f;%f;%f;%f;%d;%d;%f",
+        sscanf(charArray, "%19[^;];%04d-%02d-%02d,%02d:%02d;%f;%f;%f;%f;%d;%d;%f",
                dummyStn, &temp_year, &temp_month, &temp_day, &temp_hr,
                &temp_min, &temp_crf, &temp_temp, &temp_hum, &temp_avg_ws,
                &temp_dir, &temp_sig, &temp_bat);
@@ -269,7 +294,7 @@ void prepare_data_and_send() {
     // Try FTP Fallback Format (14 fields, semicolon separated)
     char dummyStn[20];
     res = sscanf(charArray,
-                 "%[^;];%04d-%02d-%02d,%02d:%02d;%f;%f;%f;%f;%d;%f;%d;%f",
+                 "%19[^;];%04d-%02d-%02d,%02d:%02d;%f;%f;%f;%f;%d;%f;%d;%f",
                  dummyStn, &temp_year, &temp_month, &temp_day, &temp_hr,
                  &temp_min, &temp_crf, &temp_temp, &temp_hum, &temp_avg_ws,
                  &temp_dir, &temp_press, &temp_sig, &temp_bat);
@@ -554,7 +579,9 @@ void prepare_data_and_send() {
   }
 
   // Direct Layer-4 TCP Socket Engine connects directly to destination IP / domain
-  success_count = send_at_cmd_data(http_data, false);
+  success_count = 0;
+  if (srv1_trial_slot && data_mode == eCurrentData && !secondary_send_active) server1_first_try(); // v7.06
+  if (success_count == 0) success_count = send_at_cmd_data(http_data, false);
   if (success_count == 0) {
     debugln("[HTTP] 1st Attempt (Fast) failed. Retrying in 2s (Fast Attempt 2)...");
     vTaskDelay(2000 / portTICK_PERIOD_MS);
@@ -1093,7 +1120,10 @@ void send_http_data() {
   // Lock target profile index to the unit's configured primary profile index
   if (primary_http_no >= 0 && primary_http_no < (int)(sizeof(httpSet) / sizeof(httpSet[0]))) {
     http_no = primary_http_no;
+    server1_use(); // v7.06: set, or given up, since the last slot
   }
+  srv1_trial_slot = srv1.state == SRV1_TRIAL && !(server_mode == 1 && secondaryServer.serverName[0]);
+  srv1_tried = false;
 
   struct http_params primary_backup;
   bool is_server2_override = false;
@@ -1262,6 +1292,21 @@ void send_http_data() {
   debugln();
   data_mode = eCurrentData; // Set the data mode
   prepare_data_and_send();
+  // v7.06: no record this slot, so the server on trial was not asked: the backlog goes to the old server, not to one
+  // that has not stored a record yet (a wrong address that answers 200 to anything would have taken it)
+  if (srv1_trial_slot && !srv1_tried) server1_use_old();
+  if (srv1_tried) { // v7.06: sent to the old server as well if the new one did not take it
+    const bool by_new = success_count == 1 && !strcmp(httpSet[http_no].serverName, srv1.now.host) &&
+                        !strcmp(httpSet[http_no].Port, srv1.now.port) && !strcmp(httpSet[http_no].Link, srv1.now.path) &&
+                        !strcmp(httpSet[http_no].Key, srv1.now.key);
+    if (srv1_slot_result(&srv1, by_new, success_count == 1 && !by_new)) {
+      server1_save();
+      debugf("[SRV1] %s\n", srv1.state == SRV1_KEPT ? "The new server stored the record: kept."
+                           : srv1.state == SRV1_RETURNED ? "The new server was given up: back to the old one."
+                                                         : "The new server did not take the record: tried again next slot.");
+    }
+  }
+  srv1_trial_slot = false;
   // v7.04: not delivered: the record must be in the backlog. prepare_data_and_send queues it when its
   // retries give up; on its early returns (file lock busy, no station ID) and if that write failed,
   // nothing did. queue_slot_record does nothing if it is queued already.
@@ -1321,6 +1366,7 @@ void send_http_data() {
       // for the backlog, which goes to the first server (it has it already)
       const int primary_result = success_count;
       secondary_send_active = true;
+      httpPostRequest[0] = '\0'; // v7.06: it named server 1, where the modem's own HTTP sent server 2's copy
       prepare_data_and_send();
       secondary_send_active = false;
       success_count = primary_result;
@@ -1813,6 +1859,87 @@ static bool http_stack_prepare() {
   return true;
 }
 
+// The text from "+CIPOPEN: 0," on: connected only when the number after the comma is 0
+static bool cipopen_ok(const char *r) {
+  const char *p = r + strlen("+CIPOPEN: 0,");
+  return p[0] == '0' && !(p[1] >= '0' && p[1] <= '9');
+}
+
+// v7.06: the result of AT+CIPOPEN ("+CIPOPEN: 0,<err>", 0 = connected). A refused connection used to wait the
+// whole timeout, as only "0,0" was looked for: up to 15 s awake with the modem on for each try.
+static bool tcp_open_result(uint32_t timeout_ms) {
+  if (!waitForResponse("+CIPOPEN: 0,", timeout_ms)) return false;
+  const uint32_t t = millis();
+  const char *r = strstr(modem_response_buf, "+CIPOPEN: 0,");
+  while (r && !strchr(r, '\n') && millis() - t < 500) { // the digits after the comma may still be on the way
+    waitForResponseNoFlush("\n", 50);
+    r = strstr(modem_response_buf, "+CIPOPEN: 0,");
+  }
+  return r && cipopen_ok(r);
+}
+
+// The modem's answer in modem_response_buf on one line, for the log
+#if DEBUG == 1
+static const char *modem_answer_line() {
+  static char line[72];
+  size_t n = 0;
+  for (const char *p = modem_response_buf; *p && n < sizeof(line) - 1; p++) {
+    if (*p > ' ') line[n++] = *p;
+    else if (n && line[n - 1] != ' ') line[n++] = ' ';
+  }
+  line[n] = '\0';
+  return line;
+}
+#endif
+
+// v7.06: opens the modem's socket service. "OK" only says the command was taken: the service is open when
+// "+NETOPEN: 0" comes (AT+CIPOPEN used to follow the OK at once). The question AT+NETOPEN? is answered
+// "+NETOPEN: 0" while it is closed, so that answer must not be taken for the other.
+static bool tcp_net_open() {
+  SerialSIT.println("AT+NETOPEN?");
+  waitForResponse("OK", 2000);
+  if (strstr(modem_response_buf, "+NETOPEN: 1") != NULL) return true;
+  const uint32_t t = millis();
+  SerialSIT.println("AT+NETOPEN");
+  bool open = false;
+  if (waitForResponse("+NETOPEN: ", 10000)) {   // empties the buffer first
+    const char *r = strstr(modem_response_buf, "+NETOPEN: ");
+    const uint32_t t2 = millis();
+    while (r && !strchr(r, '\n') && millis() - t2 < 500) {
+      waitForResponseNoFlush("\n", 50);
+      r = strstr(modem_response_buf, "+NETOPEN: ");
+    }
+    open = r && atoi(r + 10) == 0 && r[10] == '0';
+  }
+  debugf("[NET] Socket service %s after %lu ms: %s\n", open ? "open" : "NOT open", (unsigned long)(millis() - t),
+         modem_answer_line());
+  if (!open) {   // refused ("already opened"), or the line was missed: the state decides
+    SerialSIT.println("AT+NETOPEN?");
+    waitForResponse("OK", 2000);
+    open = strstr(modem_response_buf, "+NETOPEN: 1") != NULL;
+  }
+  return open;
+}
+
+// v7.06: waits for the server's answer to a request just sent. True: it has begun ("HTTP/1."). False: none came in
+// timeout_ms, or the server closed the connection without one (*closed). The Bihar server does that at random to about
+// half of all connections (17 Dec 2026: 13 of 24 from an office line too), and the unit then waited the 15 s out
+// with the modem on: a third of its time awake.
+#define SEND_CLOSED_TRIES 3   // tries at one address when the server closes without an answer
+static bool tcp_answer_wait(uint32_t timeout_ms, bool *closed) {
+  *closed = false;
+  const uint32_t t = millis();
+  while (millis() - t < timeout_ms) {
+    if (waitForResponseNoFlush("HTTP/1.", 100)) return true;
+    if (strstr(modem_response_buf, "+IPCLOSE") != NULL) {
+      if (waitForResponseNoFlush("HTTP/1.", 200)) return true;   // what was still on its way from the modem
+      *closed = true;
+      return false;
+    }
+  }
+  return false;
+}
+
 int send_at_cmd_data(char *payload, bool robust) {
   uint32_t start_time = millis();
   strcpy(diag_http_fail_reason, "NONE"); // Clear stale context
@@ -1821,12 +1948,7 @@ int send_at_cmd_data(char *payload, bool robust) {
   debugf("Payload is %s\n", payload);
 
   // --- METHOD 1: DIRECT TCP SOCKET HTTP POST (100% System A & B / Airtel & BSNL Compatible) ---
-  SerialSIT.println("AT+NETOPEN?");
-  waitForResponse("OK", 2000);
-  if (strstr(modem_response_buf, "+NETOPEN: 1") == NULL) {
-    SerialSIT.println("AT+NETOPEN");
-    waitForResponse("OK", 5000);
-  }
+  const bool net_open = tcp_net_open();   // v7.06
 
   const char *srvDomain = httpSet[http_no].serverName;
   const char *srvIp = httpSet[http_no].IP;
@@ -1838,13 +1960,15 @@ int send_at_cmd_data(char *payload, bool robust) {
   const char *contentType = !strcmp(httpSet[http_no].Format, "json") ? "application/json" : "application/x-www-form-urlencoded";
 
   // IP Direct First for ultra-fast connection, Domain Fallback second
-  const char *hosts[2] = {
-    (srvIp[0] != '\0' && strcmp(srvIp, "0.0.0.0") != 0) ? srvIp : srvDomain,
-    srvDomain
-  };
+  // v7.06 (user, 16 Dec 2026): the Bihar server by name first. It moved, its old address still answered, and
+  // records went there instead.
+  const char *ipHost = (srvIp[0] != '\0' && strcmp(srvIp, "0.0.0.0") != 0) ? srvIp : srvDomain;
+  const bool name_first = !strcmp(srvDomain, BIHAR_ACTIVE_DOMAIN);
+  const char *hosts[2] = { name_first ? srvDomain : ipHost, name_first ? ipHost : srvDomain };
 
+  int closed_tries = 0;     // v7.06: at this address, closed by the server without an answer
   bool m1_answered = false; // v7.04: the server answered (not accepted) on the IP route
-  for (int h = 0; h < 2; h++) {
+  for (int h = 0; h < 2 && net_open; h++) { // v7.06: no socket can open without it: Method 2 at once
     const char *connHost = hosts[h];
     if (connHost == NULL || connHost[0] == '\0') continue;
     if (h == 1 && strcmp(hosts[0], hosts[1]) == 0) continue; // Skip redundant trial
@@ -1867,7 +1991,12 @@ int send_at_cmd_data(char *payload, bool robust) {
     snprintf(openCmd, sizeof(openCmd), "AT+CIPOPEN=0,\"TCP\",\"%s\",%d", connHost, portNum);
     SerialSIT.println(openCmd);
 
-    if (waitForResponse("+CIPOPEN: 0,0", 15000)) {
+    bool closed = false;
+    const uint32_t conn_t = millis();
+    const bool connected = tcp_open_result(15000);
+    debugf("[NET] %s: %s after %lu ms%s%s\n", h ? "Second address" : "First address", connected ? "connected" : "NOT connected",
+           (unsigned long)(millis() - conn_t), connected ? "" : ": ", connected ? "" : modem_answer_line());
+    if (connected) {
       SerialSIT.println("ATE0");
       waitForResponse("OK", 1000);
       char sendCmd[32];
@@ -1884,10 +2013,13 @@ int send_at_cmd_data(char *payload, bool robust) {
         // a 500 page with "Content-Length: 1200" was taken as success and the record
         // was dropped from the backlog.
         modem_response_buf[0] = '\0'; // drop the "> " prompt text so nothing stale can match
-        waitForResponseNoFlush("HTTP/1.", 15000);
+        const uint32_t sent_t = millis();
+        const bool answered = tcp_answer_wait(15000, &closed); // v7.06
+        debugf("[NET] %s after %lu ms\n", answered ? "Answer" : closed ? "Closed by the server, no answer," : "No answer",
+               (unsigned long)(millis() - sent_t));
         uint32_t respStart = millis();
         // The server closes the connection (Connection: close) after the body.
-        while (strstr(modem_response_buf, "+IPCLOSE") == NULL &&
+        while (answered && strstr(modem_response_buf, "+IPCLOSE") == NULL &&
                (millis() - respStart < 5000)) {
           while (SerialSIT.available()) {
             int len = strlen(modem_response_buf);
@@ -1908,7 +2040,7 @@ int send_at_cmd_data(char *payload, bool robust) {
         bool srv_rejected = (strstr(body, "Rejected") || strstr(body, "rejected") ||
                              strstr(body, "REJECTED") || strstr(body, "Invalid") ||
                              strstr(body, "invalid"));
-        const bool foreign = !srv_rejected && body_is_foreign_page(body, httpSet[http_no].serverName); // v7.06
+        const bool foreign = !srv_rejected && (body_is_foreign_page(body, page_check_host()) || (srv1_trying && !srv1_says_stored(body))); // v7.06
 
         if (http_status >= 200 && http_status <= 202 && !srv_rejected && !foreign) {
           debugf("[HTTP] Direct TCP Socket POST delivered (HTTP %d).\n", http_status);
@@ -1930,7 +2062,10 @@ int send_at_cmd_data(char *payload, bool robust) {
         }
         if (http_status > 0) {
           // The server answered "no". Another route or a radio reset won't change that.
-          if (srv_rejected) {
+          if (srv_rejected && srv1_trying) { // v7.06: the clock is not set by a server that has not proved itself
+            debugf("[HTTP] The new server REJECTED the record (HTTP %d): %.60s\n", http_status, body);
+            strncpy(diag_http_fail_reason, "REJECTED", sizeof(diag_http_fail_reason) - 1);
+          } else if (srv_rejected) {
             diag_rejected_count++;
             debugf("[HTTP] Server REJECTED the record (HTTP %d): %.60s\n", http_status, body);
             // A rejection is most often the clock: correct it now.
@@ -1949,7 +2084,8 @@ int send_at_cmd_data(char *payload, bool robust) {
           // 0, a network failure: the record was posted again and again, and a backlog record that
           // got this answer stopped the backlog at the same place every slot. An answer on the IP
           // route gets one try by name first (an old IP may now be another server).
-          if (h == 0 && strcmp(hosts[0], hosts[1]) != 0 && hosts[1][0] != '\0') {
+          // v7.06: not after an answer by name: the address is the same server
+          if (h == 0 && !name_first && strcmp(hosts[0], hosts[1]) != 0 && hosts[1][0] != '\0') {
             m1_answered = true;
             continue;
           }
@@ -1959,11 +2095,20 @@ int send_at_cmd_data(char *payload, bool robust) {
       SerialSIT.println("AT+CIPCLOSE=0");
       waitForResponse("OK", 2000);
     }
+    // v7.06: closed without an answer: the same address again at once, it answers the next time as often as not.
+    // The record is the same, character for character, should the server have taken it after all.
+    if (closed && ++closed_tries < SEND_CLOSED_TRIES) h--;
+    else closed_tries = 0;
   }
 
   // v7.04: the IP route answered and the name could not be reached: that answer stands (Method 2
   // would only post the record once more)
   if (m1_answered) return 4;
+
+  if (srv1_trying) {       // v7.06: the old server is next; the modem's own HTTP is not tried for a server on trial
+    if (!net_open) srv1_tried = false; // no socket at all: not the new server's fault
+    return 0;
+  }
 
   // --- METHOD 2: FALLBACK TO HIGH-LEVEL AT+HTTPINIT STACK ---
   debugln("[HTTP] TCP Socket POST unconfirmed. Trying High-Level AT+HTTPINIT fallback...");
@@ -2173,7 +2318,7 @@ int send_at_cmd_data(char *payload, bool robust) {
   // accepted" and the record could be set aside although the server had stored it. A body that
   // could not be read at all is left unknown (0: sent again; a duplicate at worst, never a loss).
   (void)is_success;
-  bool success = body_read && !is_rejected && !is_invalid && !body_is_foreign_page(payload_ptr, httpSet[http_no].serverName); // v7.06: page
+  bool success = body_read && !is_rejected && !is_invalid && !body_is_foreign_page(payload_ptr, page_check_host()); // v7.06: page
 
   if (success) {
     debugln("GPRS SEND : It is a Success");
