@@ -1245,23 +1245,27 @@ void setup() {
     unit_doc_name(UNIT_VER, unit_doc, sizeof(unit_doc));
     unit_doc_name(last_fw_ver, last_doc, sizeof(last_doc));
     const bool to_bihar = changed_to_bihar(unit_doc, last_doc);
-    if (changed_network(unit_doc, last_doc)) {   // before firmware.doc is updated: a power cut here does it again
+    const bool other_network = changed_network(unit_doc, last_doc);
+    if (other_network) {   // before firmware.doc is updated: a power cut here does it again
       debugln("[BOOT] Other network than before: sending on, server 1 only, server 2 cleared.");
       if (live_post_muted) sending_set_stopped(false);
       if (server_mode != 0) server_mode_save(0);
       if (secondaryServer.serverName[0]) server2_save(SERVER2_DOMAIN, atoi(SERVER2_PORT), SERVER2_PATH, SERVER2_KEY);
     }
-    if (to_bihar) {
-      // v7.06 (user, 16 Dec 2026): a unit changed to Bihar TRG starts at 0.5 mm, not at the resolution saved for
-      // its old network, and without its old records: TRG to TRG is not a cross-flash below, so the old
-      // network's unsent records went to the Bihar server. Station ID kept. Before firmware.doc is updated: a
-      // power cut here does it again at the next start. A Bihar update keeps the resolution and the records.
-      debugln("[BOOT] Changed to Bihar: old records wiped, rain resolution back to the default.");
-      backlog_wipe_locked();   // first: what must never reach the Bihar server
+    if (other_network) {
+      // v7.06 (user, 16 and 17 Dec 2026): a unit changed to another network starts without its old records: TRG to TRG
+      // is not a cross-flash below, so the old network's unsent records went to the new network's server. Station ID
+      // kept. Before firmware.doc is updated: a power cut here does it again at the next start. An update within the
+      // same network keeps the records.
+      debugln("[BOOT] Other network: old records wiped.");
+      backlog_wipe_locked();   // first: what must never reach the new network's server
       spiffs_wipe_locked([](const char *p) {
         return spiffs_keep_identity(p) || !strcmp(p, "/firmware.doc") || !strcmp(p, "/sd_fw_md5.txt") ||
                !strcmp(p, "/sd_fw_img.txt") || !strcmp(p, "/sd_fw_ver.txt");
       });
+    }
+    if (to_bihar) {   // v7.06 (user, 16 Dec 2026): Bihar starts at 0.5 mm, not at the resolution of the old network
+      debugln("[BOOT] Changed to Bihar: rain resolution back to the default.");
       RF_RESOLUTION = DEFAULT_RF_RESOLUTION;
       Preferences rfPrefs;
       if (rfPrefs.begin("sys-config", false)) {
@@ -1298,7 +1302,7 @@ void setup() {
               isCrossFlash = false;
           }
       }
-      if (to_bihar) isCrossFlash = true;   // v7.06: the day's total and the counters start at 0 too
+      if (other_network) isCrossFlash = true;   // v7.06: the day's total and the counters start at 0 too
 
       if (isCrossFlash) {
           debugln("[OTA] CROSS-FLASH DETECTED (Different config type). Automating factory wipe...");
