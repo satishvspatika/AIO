@@ -55,6 +55,7 @@
 #include <RTClib.h>
 #include "safe_rtc.h" // v7.06
 #include "server1.h"  // v7.06
+#include "office_srv.h" // v7.06
 #include <SD.h>
 #include <SPIFFS.h>
 #include <Update.h>
@@ -153,6 +154,10 @@ bool server_mode_save(int mode);
 bool sms_send_text(const char *number, const char *text, unsigned long confirm_ms);
 void send_sms();
 const char *ota_server_host();
+bool ota_server_is_set();        // v7.06
+bool office_settings_changed();  // v7.06 (sms_remote.ino)
+bool office_settings_reset();
+bool sending_set_stopped(bool stop);
 int ota_server_port();
 bool ota_server_set(const char *host, int port);
 void health_note_clock_change(long seconds);
@@ -809,6 +814,7 @@ enum UI_FIELD_ID {
   FLD_DELETE_DATA,
   FLD_SD_COPY,
   FLD_SD_FW,      // v7.01: SD FW UPDATE (firmware from the SD card, keypad only)
+  FLD_OFFICE,     // v7.06: OFFICE SETTINGS (sending stopped: resume; what the office changed: back to built-in)
   FLD_BATTERY,
 #if USE_NUVOTON_UI == 1
   FLD_BATTERY_3V3,

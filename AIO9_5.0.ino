@@ -73,6 +73,16 @@ static void unit_doc_name(const char *v, char *out, size_t n) {
 static bool changed_to_bihar(const char *now, const char *last) {
   return strstr(now, "-BIH-") && !strstr(last, "-BIH-") && (strstr(last, "-DMC-") || strstr(last, "-GEN-"));
 }
+// v7.06: this firmware is for another network than the last one on the unit (both names known). What the office set for
+// the old network does not hold for the new one: a unit stopped there stayed silent here, one set to "server 2
+// only" sent this network's records to the old network's server 2
+static const char *unit_network(const char *doc) {
+  return strstr(doc, "-BIH-") ? "BIH" : strstr(doc, "-DMC-") ? "DMC" : strstr(doc, "-GEN-") ? "GEN" : "";
+}
+static bool changed_network(const char *now, const char *last) {
+  const char *n = unit_network(now), *l = unit_network(last);
+  return n[0] && l[0] && strcmp(n, l) != 0;
+}
 char chip_id[13] = "";
 
 // v5.66: Core System State (Moved from globals.h)
@@ -383,6 +393,7 @@ ui_data_t ui_data[FLD_COUNT] = {
     {11, "DELETE DATA?", "YES?", eNumeric},          // 13
     {12, "COPY TO SDCARD?", "YES?", eDisplayOnly},   // 14
     {32, "SD FW UPDATE", "PRESS SET", eDisplayOnly}, // v7.01
+    {33, "OFFICE SETTINGS", "BUILT-IN", eDisplayOnly}, // v7.06
     {13, "GPRS POWER", "0", eLive},                  // 15
 #if USE_NUVOTON_UI == 1
     {29, "MCU POWER", "0", eLive},                   // 16
@@ -1234,6 +1245,12 @@ void setup() {
     unit_doc_name(UNIT_VER, unit_doc, sizeof(unit_doc));
     unit_doc_name(last_fw_ver, last_doc, sizeof(last_doc));
     const bool to_bihar = changed_to_bihar(unit_doc, last_doc);
+    if (changed_network(unit_doc, last_doc)) {   // before firmware.doc is updated: a power cut here does it again
+      debugln("[BOOT] Other network than before: sending on, server 1 only, server 2 cleared.");
+      if (live_post_muted) sending_set_stopped(false);
+      if (server_mode != 0) server_mode_save(0);
+      if (secondaryServer.serverName[0]) server2_save(SERVER2_DOMAIN, atoi(SERVER2_PORT), SERVER2_PATH, SERVER2_KEY);
+    }
     if (to_bihar) {
       // v7.06 (user, 16 Dec 2026): a unit changed to Bihar TRG starts at 0.5 mm, not at the resolution saved for
       // its old network, and without its old records: TRG to TRG is not a cross-flash below, so the old

@@ -134,6 +134,52 @@ static bool office_save(char nums[SMS_OFFICE_MAX][11]) {
   return ok;
 }
 
+// v7.06 (user, 17 Dec 2026): STOP is kept for good (restart, power cut, update and ERASE_DATA leave it), and only a
+// RESUME that reached the unit ended it. The keypad can too now (OFFICE SETTINGS, lcdkeypad.ino).
+bool sending_set_stopped(bool stop) {
+  live_post_muted = stop;
+  Preferences p;
+  if (!p.begin("sys-config", false)) return false;
+  const bool ok = p.putBool("muted", stop) > 0;
+  p.end();
+  return ok;
+}
+
+static bool office_numbers_set() {
+  Preferences p;
+  if (!p.begin("sms-cfg", true)) return false;
+  const bool set = p.getBool("init", false);
+  p.end();
+  return set;
+}
+
+// v7.06: anything the office changed for this unit (servers, office address, office numbers)
+bool office_settings_changed() {
+  return srv1.now.host[0] || server_mode != 0 || strcmp(secondaryServer.serverName, SERVER2_DOMAIN) != 0 ||
+         ota_server_is_set() || office_numbers_set();
+}
+
+// All of it back to what is built into the firmware. Called with modemMutex held: not in the middle of a send.
+bool office_settings_reset() {
+  bool ok = server1_set("", 0, "", "") != -1;
+  ok &= server_mode == 0 || server_mode_save(0);
+  if (strcmp(secondaryServer.serverName, SERVER2_DOMAIN) != 0) {
+    ok &= server2_save(SERVER2_DOMAIN, atoi(SERVER2_PORT), SERVER2_PATH, SERVER2_KEY);
+  }
+  if (ota_server_is_set()) ok &= ota_server_set(NULL, 0);
+  if (office_numbers_set()) {
+    Preferences p;
+    if (p.begin("sms-cfg", false)) {
+      ok &= p.putBool("init", false) > 0;   // the list built in is used again
+      p.end();
+    } else {
+      ok = false;
+    }
+  }
+  debugf("[CMD] Keypad: office settings back to the built-in ones: %s\n", ok ? "done" : "FAILED");
+  return ok;
+}
+
 static int office_count(char nums[SMS_OFFICE_MAX][11]) {
   int c = 0;
   for (int i = 0; i < SMS_OFFICE_MAX; i++) c += (nums[i][0] != '\0');
@@ -537,13 +583,7 @@ static bool cmd_change(sms_cmd_t cmd, const char *arg, char *out, size_t osz) {
       done = true;
       break;
     }
-    live_post_muted = stop;
-    Preferences p;
-    bool ok = p.begin("sys-config", false);
-    if (ok) {
-      ok = p.putBool("muted", stop) > 0;
-      p.end();
-    }
+    const bool ok = sending_set_stopped(stop);
     done = ok;
     if (!ok) {
       snprintf(out, osz, "STN %s NOT CHANGED: flash write failed", stn);

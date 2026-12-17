@@ -21,6 +21,8 @@ want "no login, no command" '/login$' "$(ch STOP -d sure=1)"; want "nothing queu
 post /login -d user=admin -d password=testonly > /dev/null
 want "not before the unit asked with z" 'not asked for signed' "$(ch STOP -d sure=1)"
 out=$("$T/oc" $P 20 21 22 19 23); want "once an hour: slots 19 and 23 only" 'SLOT 22 requests=0.*' "$out"; want "asks at 19" 'SLOT 19 requests=1' "$out"
+asks() { grep -oE 'requests=[1-9]' <<< "$1" | wc -l | tr -d ' '; }
+want "24 times a day" '^24$' "$(asks "$("$T/oc" $P $(seq 0 95))")"; want "low battery: 6 times a day, not never" '^6$' "$(asks "$("$T/oc" $P lowbat $(seq 0 95))")"
 want "stop queued" 'Stop sending: waiting' "$(ch STOP -d sure=1)"
 want "stop twice" 'already waiting' "$(ch STOP -d sure=1)"
 want "bad mode" 'Choose which' "$(ch SET_SERVER_MODE -d mode=7)"

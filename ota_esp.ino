@@ -201,18 +201,30 @@ void ota_sd_wrote_spare(bool installed) {
 // OFF for the built-in one; v6.57, as the LPC unit's OTASRV.DAT). Kept in NVS "ota-srv".
 static char ota_srv_host[48] = "";
 static int ota_srv_port = 0;
+// v7.06: a set address that does not answer: the built-in office is asked too (office_srv.h)
+static bool ota_srv_custom = false, ota_srv_worked = false, ota_srv_fallback = false;
+RTC_DATA_ATTR static osrv_t ota_srv_try = {0, 0};
+// v7.06: after an office command or a SEND STATUS the next slots ask for commands too: someone is at work on this
+// station
+#define OFFICE_CMD_FOLLOW 4
+RTC_DATA_ATTR static uint8_t office_cmd_follow = 0;
 
 static void ota_server_load() {
   if (ota_srv_port) return;
   snprintf(ota_srv_host, sizeof(ota_srv_host), "%s", OTA_SERVER_HOST);
   ota_srv_port = OTA_SERVER_TCP_PORT;
+  ota_srv_custom = ota_srv_worked = ota_srv_fallback = false;
   Preferences p;
   if (p.begin("ota-srv", true)) {
     char h[48] = "";
     p.getString("host", h, sizeof(h));
     const int port = p.getInt("port", 0);
+    ota_srv_worked = p.getBool("ok", false);
     p.end();
-    if (h[0] && port > 0 && port < 65536) {
+    ota_srv_custom = h[0] && port > 0 && port < 65536;
+    ota_srv_fallback = ota_srv_custom && osrv_builtin_turn(&ota_srv_try, ota_srv_worked);
+    if (ota_srv_fallback) debugf("[OTA] %s does not answer: the built-in office is asked this time.\n", h);
+    if (ota_srv_custom && !ota_srv_fallback) {
       snprintf(ota_srv_host, sizeof(ota_srv_host), "%s", h);
       ota_srv_port = port;
     }
@@ -228,13 +240,49 @@ bool ota_server_set(const char *host, int port) {
   if (!p.begin("ota-srv", false)) return false;
   bool ok;
   if (host) {
+    if (p.isKey("ok")) p.remove("ok");   // v7.06: not known to work yet
     ok = p.putString("host", host) > 0 && p.putInt("port", port) > 0;
   } else {
     ok = p.clear();
   }
   p.end();
+  ota_srv_try = {0, 0};
   ota_srv_port = 0;            // read again at the next use
   return ok;
+}
+
+// v7.06: an address set from the office is in use (the keypad's OFFICE SETTINGS)
+bool ota_server_is_set() {
+  Preferences p;
+  if (!p.begin("ota-srv", true)) return false;
+  const bool set = p.isKey("host");
+  p.end();
+  return set;
+}
+
+// v7.06: did the office asked just now answer as the office does?
+static void ota_server_note(bool ok) {
+  if (!ota_srv_custom) return;
+  switch (osrv_note(&ota_srv_try, ota_srv_worked, ota_srv_fallback, ok)) {
+  case OSRV_MARK_WORKED: {
+    Preferences p;
+    if (p.begin("ota-srv", false)) {
+      ota_srv_worked = p.putBool("ok", true) > 0;
+      p.end();
+    }
+    break;
+  }
+  case OSRV_ASK_BUILTIN:         // at the next slot, not after the hour or the half day the commands wait then
+    office_cmd_misses = 0;
+    if (office_cmd_follow == 0) office_cmd_follow = 1;
+    break;
+  case OSRV_DROP:
+    debugln("[OTA] The office address that was set never answered, the built-in one does: back to it.");
+    ota_server_set(NULL, 0);
+    break;
+  default:
+    break;
+  }
 }
 
 static uint32_t ota_crc32(uint32_t crc, const uint8_t *p, size_t n) {   // zlib's CRC-32
@@ -290,11 +338,6 @@ static bool ota_sock_connect() {
   ota_sock_open = tcp_open_result(20000); // v7.06: a refused connection is known at once (gprs_http.ino)
   return ota_sock_open;
 }
-
-// v7.06: after an office command or a SEND STATUS the next slots ask for commands too: someone is at work on this
-// station
-#define OFFICE_CMD_FOLLOW 4
-RTC_DATA_ATTR static uint8_t office_cmd_follow = 0;
 
 static int ota_http_get(const char *path, const uint8_t **body, int *status) {
   *status = 0;
@@ -726,8 +769,10 @@ bool ota_keypad_status() {
   hd_add(path, sizeof(path), "sd", sd_card_ok ? "1" : "0");
   int status = 0;
   const uint8_t *body = NULL;
+  ota_srv_port = 0;   // v7.06: which office this time
   const int blen = ota_http_get(path, &body, &status);
   const bool ok = blen >= 4 && status == 200 && strncmp((const char *)body, "OTA ", 4) == 0;
+  ota_server_note(ok);
   ota_sock_close();
   if (ok) {
     office_cmd_misses = 0;                     // v7.06: the office can be reached: commands are asked for again,
@@ -877,6 +922,9 @@ static bool office_cmd_slot(int slot, const char *stn) {
   }
   return (slot + 192 - OTA_DAY_SLOT % 96 - atoi(stn + 1) % 4) % OFFICE_CMD_EVERY == 0;
 }
+static bool office_cmd_low_slot(int slot, const char *stn) {   // of the hourly ones, every 4th
+  return (slot + 192 - OTA_DAY_SLOT % 96 - atoi(stn + 1) % 4) % (4 * OFFICE_CMD_EVERY) == 0;
+}
 // ---- end of v7.06 office command parse
 
 void office_cmd_step(int slot) {
@@ -890,8 +938,10 @@ void office_cmd_step(int slot) {
     debugln("[CMD] Office not reached lately: not asked until an update check or SEND STATUS gets through.");
     return;
   }
-  if (gprs_bat_low_known(OFFICE_CMD_MIN_BATTERY_V)) {
-    debugln("[CMD] GPRS battery low: office not asked for commands.");
+  // v7.06: every 4 hours, not never: a unit stopped from the office whose battery reads low for good (a divider gone
+  // bad) could not be started again from the office
+  if (gprs_bat_low_known(OFFICE_CMD_MIN_BATTERY_V) && !office_cmd_low_slot(slot, stn)) {
+    debugln("[CMD] GPRS battery low: office asked for commands every 4 hours only.");
     return;
   }
   if (xSemaphoreTake(modemMutex, pdMS_TO_TICKS(10000)) != pdTRUE) {
@@ -900,6 +950,7 @@ void office_cmd_step(int slot) {
   }
   char z[17], asked_z[17];
   static char path[760], answer[320];
+  ota_srv_port = 0;   // v7.06: which office this time (ota_server_load)
   office_cmd_question(path, sizeof(path), stn, z);
   for (int done = 0;; done++) {
     int status = 0;
@@ -907,6 +958,8 @@ void office_cmd_step(int slot) {
     ota_http_tries = done ? 2 : 1;   // an answer is worth a second connection: lost, the command runs again
     const int blen = ota_http_get(path, &body, &status);
     ota_http_tries = 2;
+    // Before any command runs: SET_OTA_SERVER changes the address
+    if (done == 0) ota_server_note(status == 200 && blen >= 4 && strncmp((const char *)body, "CMD ", 4) == 0);
     if (blen < 0 || status == 0) {
       office_cmd_misses++;
       debugf("[CMD] No answer from the office (%u in a row).\n", (unsigned)office_cmd_misses);
@@ -1037,7 +1090,9 @@ void ota_slot_step(int slot) {
   if (with_report) health_append_report(path, sizeof(path));
   int status = 0;
   const uint8_t *body = NULL;
+  ota_srv_port = 0;   // v7.06: which office this time (ota_server_load)
   const int blen = ota_http_get(path, &body, &status);
+  ota_server_note(blen >= 4 && status == 200 && strncmp((const char *)body, "OTA ", 4) == 0);
   char answer[80] = "";
   if (blen > 0 && status == 200) {
     snprintf(answer, sizeof(answer), "%.*s", blen < 79 ? blen : 79, (const char *)body);

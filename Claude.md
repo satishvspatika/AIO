@@ -153,3 +153,12 @@ Also in 7.04: server answers (3/4) no longer trigger radio resets or the hourly 
    - SET_RF_RES answers by the NVS write (what is read first at boot).
    - The unit's WiFi page: the file search listed nothing, the first file in flash was left out of the lists, and the sensor bus was held while the page was sent.
    - Left as is: OTA images go over plain HTTP with a CRC only.
+
+39. **Settings the office can change and that could lock a unit out** (2026-12-17, user: "is there any other gaps like this? fix all the gaps"). Every value kept in NVS gone through. Host tests `test_office_srv.cpp`, `test_to_bihar.cpp`, `test_office_cmd.sh`:
+   - **STOP** is kept through restarts, power cuts, updates and ERASE_DATA, and only a RESUME that reached the unit ended it. Keypad: OFFICE SETTINGS shows SENDING STOPPED; SET, SET resumes (`office_item_set`, lcdkeypad.ino). Also in the Nuvoton SYS STATUS.
+   - The same item, when not stopped and something was changed: SET, SET puts server 1, server 2, server mode, office address and office numbers back to the built-in ones (`office_settings_reset`, with modemMutex held). CLEAR or leaving it changes nothing.
+   - **Office address** (SET_OTA_SERVER): a wrong one cut the unit off from commands and updates. office_srv.h: an address that never answered is dropped once the built-in office answers (4 tries, then the built-in one); one that did answer before is kept, and the built-in one is asked too after 12 misses in a row.
+   - **Other network** (KSNDMC, Bihar, Spatika; `changed_network`): STOP, server mode and server 2 are cleared at the first start, before firmware.doc is written.
+   - GPRS battery known to be below 3.7 V: office asked for commands every 4 hours, not never (`office_cmd_low_slot`).
+   - Left as is: a command that restarts the unit (RESTART, ERASE_DATA, SET_RF_RES) ends the "asks in the next 4 slots"; the next question is the hourly one.
+   - NOT on the LPC: STOP and RESUME are by SMS only there (no office commands), so a stopped LPC unit that gets no SMS stays stopped.

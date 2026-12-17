@@ -117,6 +117,47 @@ char inpCharSet[2][49] = {"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ",
                           "0123456789./-,: "};
 char key, input_buf[17];
 
+// v7.06: OFFICE SETTINGS. Sending stopped by the office: SET, SET resumes it. Otherwise, what the office changed
+// (servers, office address, office numbers): SET, SET puts it back to what is built in. One thing at a time.
+static uint8_t office_item_ask = 0;        // 1: "are you sure" is shown
+static unsigned long office_item_until = 0; // a result stays on the screen until then
+static void office_item_show() {
+  static unsigned long read_at = 0;
+  static bool changed = false;
+  if (office_item_ask || (long)(office_item_until - millis()) > 0) return;
+  if (read_at == 0 || millis() - read_at > 3000) {
+    changed = office_settings_changed();
+    read_at = millis() | 1;
+  }
+  strcpy(ui_data[FLD_OFFICE].topRow, live_post_muted ? "SENDING STOPPED" : "OFFICE SETTINGS");
+  strcpy(ui_data[FLD_OFFICE].bottomRow, live_post_muted ? "SET TO RESUME" : changed ? "CHANGED: SET" : "BUILT-IN");
+}
+static void office_item_set() {
+  static bool resume = false;
+  if (!office_item_ask) {
+    resume = live_post_muted;
+    if (!resume && !office_settings_changed()) return;
+    office_item_ask = 1;
+    strcpy(ui_data[FLD_OFFICE].topRow, resume ? "RESUME SENDING?" : "USE BUILT-IN?");
+    strcpy(ui_data[FLD_OFFICE].bottomRow, "PRESS SET: YES");
+    return;
+  }
+  office_item_ask = 0;
+  const char *said;
+  if (resume) {
+    said = sending_set_stopped(false) ? "SENDING AGAIN" : "FAILED:TRY AGAIN";
+    debugln("[UI] Sending resumed on the keypad.");
+  } else if (xSemaphoreTake(modemMutex, pdMS_TO_TICKS(3000)) == pdTRUE) {   // a send uses these settings
+    said = office_settings_reset() ? "DONE: BUILT-IN" : "FAILED:TRY AGAIN";
+    xSemaphoreGive(modemMutex);
+  } else {
+    said = "BUSY, TRY AGAIN";
+  }
+  strcpy(ui_data[FLD_OFFICE].topRow, "OFFICE SETTINGS");
+  snprintf(ui_data[FLD_OFFICE].bottomRow, 17, "%s", said);
+  office_item_until = millis() + 3000;
+}
+
 // Returns true if the field should be shown for the current SYSTEM
 bool isFieldVisible(int fld_id) {
 #if ENABLE_WEBSERVER == 0
@@ -378,10 +419,11 @@ void refresh_sensor_data() {
 
   // Dynamic SYS STATUS Top Row Issue reporting with marquee scrolling for issues
 #if USE_NUVOTON_UI == 1
-  const char* active_issues[16];
+  const char* active_issues[20];   // v7.06: was 16, one less than can be true at once
   int issue_count = 0;
   char http_err_buf[17] = "";
 
+  if (live_post_muted) active_issues[issue_count++] = "SENDING STOPPED";   // v7.06
   if (low_bat_mode_active) active_issues[issue_count++] = "LOW BAT MODE";
   if (!diag_rtc_battery_ok) active_issues[issue_count++] = "RTC FAULT";
   // v7.03: below 2.5 V no divider on the pin (not a real LFP reading); GPRS: believed readings only
@@ -479,6 +521,7 @@ void refresh_sensor_data() {
     xSemaphoreGive(i2cMutex);
   }
   
+  if (cur_fld_no == FLD_OFFICE) office_item_show();   // v7.06
   if (cur_fld_no == FLD_INST_WS) snprintf(ui_data[FLD_INST_WS].bottomRow, 17, "%0.2f", cur_wind_speed);
   else if (cur_fld_no == FLD_AVG_WS) snprintf(ui_data[FLD_AVG_WS].bottomRow, 17, "%0.2f", cur_avg_wind_speed);
   else if (cur_fld_no == FLD_WIND_DIR) snprintf(ui_data[FLD_WIND_DIR].bottomRow, 17, "%03d", (int)windDir);
@@ -981,6 +1024,7 @@ void lcdkeypad(void *pvParameters) {
         switch (i) {
         case 1: // CLEAR
           if (cur_fld_no == FLD_SD_FW) sd_fw_keypad_reset();   // v7.01
+          if (cur_fld_no == FLD_OFFICE) { office_item_ask = 0; show_now = 1; }   // v7.06
           if (cur_mode == eEditOn) {
             if (cur_fld_no == FLD_RF_RES) {
               rf_res_edit_state = 0;
@@ -1015,6 +1059,7 @@ void lcdkeypad(void *pvParameters) {
             if (cur_pos_no < 16) input_buf[cur_pos_no] = inpCharSet[ui_data[cur_fld_no].fieldType][cur_char_no];
           } else {
             if (cur_fld_no == FLD_SD_FW) sd_fw_keypad_reset();   // v7.01: leaving it installs nothing
+            office_item_ask = 0;                                  // v7.06: leaving it changes nothing
             int start_fld = cur_fld_no;
             do {
               cur_fld_no = (cur_fld_no + 1) % FLD_COUNT;
@@ -1091,6 +1136,9 @@ void lcdkeypad(void *pvParameters) {
 #else
             digitalWrite(32, LOW);
 #endif
+          } else if (cur_fld_no == FLD_OFFICE) {   // v7.06
+            office_item_set();
+            show_now = 1;
           } else if (cur_fld_no == FLD_SEND_STATUS) {
             portENTER_CRITICAL(&syncMux);
             if (sync_mode == eSyncModeInitial || sync_mode == eSMSStop || sync_mode == eHttpStop || sync_mode == eExceptionHandled) {
@@ -1587,6 +1635,7 @@ void lcdkeypad(void *pvParameters) {
             if (cur_pos_no < 16) input_buf[cur_pos_no] = inpCharSet[ui_data[cur_fld_no].fieldType][cur_char_no];
           } else {
             if (cur_fld_no == FLD_SD_FW) sd_fw_keypad_reset();   // v7.01: leaving it installs nothing
+            office_item_ask = 0;                                  // v7.06: leaving it changes nothing
             int start_fld = cur_fld_no;
             do {
               cur_fld_no = (cur_fld_no + FLD_COUNT - 1) % FLD_COUNT;

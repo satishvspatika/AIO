@@ -79,6 +79,7 @@ static const char *ota_server_host() {
 }
 static int ota_server_port() { ota_server_host(); return ota_srv_port; }
 static int sms_office_number_count() { return 5; }
+static void ota_server_note(bool ok) { printf("NOTE %d\n", ok); }   // v7.06: once a step, before any command runs
 static void ota_sock_close() { sock_open = 0; }
 static bool get_gps_coordinates(bool) {
   if (sock_open) { printf("FAIL: location asked with the office socket open\n"); exit(1); }
