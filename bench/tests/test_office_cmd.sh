@@ -90,6 +90,7 @@ want "wrong field: nothing queued" '0$' "$(post /cmd $many -d cmd=SET_SERVER_MOD
 m=$(post /cmd $many -d cmd=SET_SERVER_MODE -d mode=0 -d sure=4); want "three of four" 'waiting for .*2001.*2003.*Skipped .*2004.*7.06' "$m"
 want "one batch" '^3\|1$' "$(db "select count(*),count(distinct batch) from commands where key in (select key from stations where shown_id like 'E00200%')")"
 want "history: one line" '3 stations' "$(curl -s -b "$J" "$U/cmd/live?f=waiting")"; b=$(db 'select max(batch) from commands')
+want "live list: Cancel carries the form token" "cmd/cancel.*name='csrf'" "$(curl -s -b "$J" "$U/cmd/live?f=waiting")"
 want "history: opened" 's\?k=E002002' "$(curl -s -b "$J" "$U/cmd/live?o=$b")"; want "history: one station found" '002003' "$(curl -s -b "$J" "$U/cmd/live?q=2003")"; not "history: others not shown" '002001' "$(curl -s -b "$J" "$U/cmd/live?q=2003" | sed 's/"seen".*//')"
 want "cancel all waiting" 'Cancelled for 3 stations' "$(post /cmd/cancel -d batch=$b)"; want "cancel 0 refused" 'no such command' "$(post /cmd/cancel -d batch=0)"
 # 18 Dec 2026: SIM number and test SMS
