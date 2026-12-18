@@ -492,6 +492,30 @@ void ota_boot_init() {
 }
 
 // Every slot (from the scheduler, never inside a critical section: this reads flash).
+// v7.07 (bench 001981, 18 Dec): a confirm the office has not heard of yet. The slot that confirms (here, or the
+// scheduler at the start of the next slot) makes the update step check in once more so the page shows "Updated"
+// at once; cleared by the office's answer. Before: the update step's own confirm was refused by the lock it holds
+// itself, the scheduler confirmed next slot, and with the trial over no check went: "On trial" up to 12 h.
+static RTC_DATA_ATTR bool ota_kept_to_report = false;
+
+// REQUIRES: ota_step_running or ota_confirm_running set by the caller (st is not shared then)
+static void ota_confirm_locked() {
+  ota_load();
+  if (st.phase != 'T') return;
+  if (heal_slot_delivered) {
+    st.phase = '-';
+    st.crashes = 0;
+    ota_save();
+    esp_ota_mark_app_valid_cancel_rollback();   // for a bootloader that does have rollback
+    ota_kept_to_report = true;
+    debugln("[OTA] New firmware delivered data: confirmed.");
+  } else if (trial_missed_slots >= OTA_CONFIRM_SLOTS) {
+    ota_go_back("on the network 2 h, delivered nothing", OTA_WHY_NODATA);
+  } else if (heal_undelivered_slots >= OTA_TRIAL_MAX_SLOTS) {   // v7.07: also when it never reaches a network
+    ota_go_back("delivered nothing in 20 h", OTA_WHY_NODATA);
+  }
+}
+
 void ota_confirm_step() {
   if (sd_fw_installing) return;        // v7.01: the slot it would go back to is being written from the SD card
   portENTER_CRITICAL(&spare_mux);      // v7.07: not while the GPRS task is in an update step (next slot then)
@@ -500,19 +524,7 @@ void ota_confirm_step() {
   portEXIT_CRITICAL(&spare_mux);
   if (!mine) return;
   struct Done { ~Done() { ota_confirm_running = false; } } done;
-  ota_load();
-  if (st.phase != 'T') return;
-  if (heal_slot_delivered) {
-    st.phase = '-';
-    st.crashes = 0;
-    ota_save();
-    esp_ota_mark_app_valid_cancel_rollback();   // for a bootloader that does have rollback
-    debugln("[OTA] New firmware delivered data: confirmed.");
-  } else if (trial_missed_slots >= OTA_CONFIRM_SLOTS) {
-    ota_go_back("on the network 2 h, delivered nothing", OTA_WHY_NODATA);
-  } else if (heal_undelivered_slots >= OTA_TRIAL_MAX_SLOTS) {   // v7.07: also when it never reaches a network
-    ota_go_back("delivered nothing in 20 h", OTA_WHY_NODATA);
-  }
+  ota_confirm_locked();
 }
 
 // ---------------------------------------------------------------- the slot step
@@ -1124,10 +1136,10 @@ void ota_slot_step(int slot) {
   // twice-a-day check (up to 12 h later).
   ota_load();
   const bool was_on_trial = (st.phase == 'T');
-  ota_confirm_step();
+  ota_confirm_locked();   // v7.07: this step holds the claim (ota_confirm_step would refuse)
   ota_load();
   const uint32_t running = running_image_id();
-  if (!was_on_trial && !asked && !ota_due(slot)) return;
+  if (!was_on_trial && !asked && !ota_kept_to_report && !ota_due(slot)) return;
   if (xSemaphoreTake(modemMutex, pdMS_TO_TICKS(10000)) != pdTRUE) {
     debugln("[OTA] Modem busy: check put off.");
     return;
@@ -1159,6 +1171,7 @@ void ota_slot_step(int slot) {
     snprintf(answer, sizeof(answer), "%.*s", blen < 79 ? blen : 79, (const char *)body);
     if (with_report && strncmp(answer, "OTA ", 4) == 0) health_report_sent();
     if (strncmp(answer, "OTA ", 4) == 0) office_cmd_misses = 0;   // v7.06: commands are asked for again
+    if (strncmp(answer, "OTA ", 4) == 0 && st.phase != 'T') ota_kept_to_report = false;   // v7.07: the office knows
   }
   // v7.04: a unit stopped by SMS (VARSHA STOP) sends no records, so a new image on trial could never
   // deliver one: it stayed on trial for good (neither kept nor given back) and checked every slot. For
