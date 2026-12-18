@@ -596,6 +596,20 @@ void lcdkeypad(void *pvParameters) {
   static int calib_mode = 0; // 0=Field, 1=Test
   static char savedWakeupKey = NO_KEY;
   static int delete_confirm_state = 0; // v5.60: For two-step factory reset
+  // v7.07: an edit or an "ARE YOU SURE?" left open is forgotten when the field is left or the screen times
+  // out: one SET later (or the key that wakes the screen) no longer wipes or saves what was typed before
+  auto ui_forget_pending = [&]() {
+    if (cur_fld_no == FLD_SD_FW) sd_fw_keypad_reset();
+    office_item_ask = 0;
+    cur_mode = eEditOff;
+    if (rf_res_edit_state) { rf_res_edit_state = 0; strcpy(ui_data[FLD_RF_RES].topRow, "RF RESOLUTION"); }
+    if (delete_confirm_state) {
+      delete_confirm_state = 0;
+      snprintf(ui_data[FLD_DELETE_DATA].topRow, 17, "DELETE DATA?   %c", hw_tag);
+      strcpy(ui_data[FLD_DELETE_DATA].bottomRow, "YES?");
+    }
+    pcb_clear_state = 0;
+  };
 
   configure_keypad();
 
@@ -809,6 +823,7 @@ void lcdkeypad(void *pvParameters) {
         lcdkeypad_start = 1; // v5.77: Claim UI priority immediately before power-up delays
         digitalWrite(32, HIGH);
         vTaskDelay(200 / portTICK_PERIOD_MS); // Reduced from 1000ms since LCD was powered early at boot
+        ui_forget_pending();   // v7.07: before the field changes (SD FW is reset on its own field)
         cur_fld_no = 0; // v5.60: Ensure we always start at Station ID on wakeup
 
         if (lcd_timer == NULL) {
@@ -1058,8 +1073,7 @@ void lcdkeypad(void *pvParameters) {
             cur_char_no = (cur_char_no + 1 + len) % len;
             if (cur_pos_no < 16) input_buf[cur_pos_no] = inpCharSet[ui_data[cur_fld_no].fieldType][cur_char_no];
           } else {
-            if (cur_fld_no == FLD_SD_FW) sd_fw_keypad_reset();   // v7.01: leaving it installs nothing
-            office_item_ask = 0;                                  // v7.06: leaving it changes nothing
+            ui_forget_pending();   // v7.07 (v7.01 SD FW, v7.06 OFFICE SETTINGS): leaving a field changes nothing
             int start_fld = cur_fld_no;
             do {
               cur_fld_no = (cur_fld_no + 1) % FLD_COUNT;
@@ -1134,7 +1148,7 @@ void lcdkeypad(void *pvParameters) {
             last_nuvoton_power_off_time = millis();
             debugln("[UI] Nuvoton: 'GOING TO SLEEP' shown until sleep.");
 #else
-            digitalWrite(32, LOW);
+            lcd_power_cut_pending = true;   // v7.07: was a direct cut: no bus lock, no I2C reset (RTC reads failed)
 #endif
           } else if (cur_fld_no == FLD_OFFICE) {   // v7.06
             office_item_set();
@@ -1175,20 +1189,21 @@ void lcdkeypad(void *pvParameters) {
                  xSemaphoreGive(i2cMutex); // Safely release immediately
                  
                  // v5.70: Protect backlog wipe with fsMutex
+                 bool wiped = false;   // v7.07: "BACKLOG CLEARED" was shown when the file lock was busy
                  if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(5000)) == pdTRUE) {
                     debugln("[LCD] User confirmed CLEAR BACKLOG.");
                     backlog_wipe_locked(); // v7.04 (removes the backlog, its pointer files and ftpunsent.txt)
                     xSemaphoreGive(fsMutex);
+                    wiped = true;
                  }
-                 diag_http_present_fails = 0;
-                 diag_http_cum_fails = 0;
+                 if (wiped) { diag_http_present_fails = 0; diag_http_cum_fails = 0; }
                  pcb_clear_state = 0; 
                  get_total_backlogs(true); // v5.85: Force UI refresh of backlog count immediately
                  
                  vTaskDelay(1000 / portTICK_PERIOD_MS);
                  
                  if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
-                    lcd.clear(); lcd.print("BACKLOG CLEARED");
+                    lcd.clear(); lcd.print(wiped ? "BACKLOG CLEARED" : "BUSY: TRY AGAIN");
                     vTaskDelay(1000 / portTICK_PERIOD_MS); // allow humans to read it
                     xSemaphoreGive(i2cMutex);
                  }
@@ -1234,7 +1249,11 @@ void lcdkeypad(void *pvParameters) {
               // fabs() check is immune to this truncation issue.
               float new_res = (float)atof(input_buf);
               bool valid_res = (fabsf(new_res - 0.25f) < 0.01f) || (fabsf(new_res - 0.50f) < 0.01f);
-              if (valid_res) {
+              const bool same_res = valid_res && fabsf(((fabsf(new_res - 0.25f) < 0.01f) ? 0.25f : 0.50f) - RF_RESOLUTION) < 0.01f;
+              if (same_res) {   // v7.07: the value it has: nothing written, nothing wiped
+                debugln("[RF_RES] Same resolution: nothing changed.");
+                valid_res = false;
+              } else if (valid_res) {
                 // Snap to exact value to avoid any residual imprecision
                 new_res = (fabsf(new_res - 0.25f) < 0.01f) ? 0.25f : 0.50f;
                 RF_RESOLUTION = new_res;
@@ -1258,11 +1277,15 @@ void lcdkeypad(void *pvParameters) {
                 debugf("[RF_RES] Rejected invalid input: '%s' (parsed: %.4f)\n", input_buf, new_res);
               }
               // Wipe + reboot: only run if value was valid
-              if (valid_res && xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(3000)) == pdTRUE) {
-                 lcd.clear(); lcd.print("RES CHANGED!");
-                 vTaskDelay(1000/portTICK_PERIOD_MS);
-                 lcd.clear(); lcd.print("WIPING DATA...");
-                 xSemaphoreGive(i2cMutex); // Release before doing massive flash wipes
+              // v7.07: the wipe and restart no longer need the LCD lock (without it the new resolution stayed
+              // with the old resolution's records, and no restart)
+              if (valid_res) {
+                 if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(3000)) == pdTRUE) {
+                   lcd.clear(); lcd.print("RES CHANGED!");
+                   vTaskDelay(1000/portTICK_PERIOD_MS);
+                   lcd.clear(); lcd.print("WIPING DATA...");
+                   xSemaphoreGive(i2cMutex); // Release before doing massive flash wipes
+                 }
                  
                  // v5.70: Protect factory wipe with fsMutex
                  if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(10000)) == pdTRUE) {
@@ -1282,8 +1305,6 @@ void lcdkeypad(void *pvParameters) {
                  slot_done_save();    // v7.06
                  fault_guard_asked(); // v7.06: asked for, not a fault
                  ESP.restart();
-              } else {
-                 debugln("[LCD] ERROR: Failed to acquire i2cMutex during RF_RES factory wipe!");
               }
             }
           } else if (cur_fld_no == FLD_DELETE_DATA) {
@@ -1519,6 +1540,24 @@ void lcdkeypad(void *pvParameters) {
                         trimmed = String(p_buf);
                     }
 
+                    // v7.07: the boot rule (2-14 letters, digits or '_') before anything is wiped: a space or
+                    // 15-16 characters wiped all records, and the unit then refused the ID at its next start
+                    bool id_ok = trimmed.length() >= 2 && trimmed.length() <= 14;
+                    bool all_zero = true;
+                    for (size_t k = 0; id_ok && k < trimmed.length(); k++) {
+                      const char ch = trimmed[k];
+                      if (!isalnum((unsigned char)ch) && ch != '_') id_ok = false;
+                      if (ch != '0') all_zero = false;
+                    }
+                    if (!id_ok || all_zero) {
+                      debugf("[UI] Station ID '%s' refused\n", trimmed.c_str());
+                      strcpy(ui_data[FLD_STATION].bottomRow, "INVALID ID      ");
+                      draw_current_page();
+                      vTaskDelay(2000 / portTICK_PERIOD_MS);
+                      trimmed = String(station_name);
+                      snprintf(input_buf, sizeof(input_buf), "%s", station_name);
+                    }
+
                     // v5.78 Hardening: Detect ID change and trigger mandatory data wipe
                     if (trimmed != String(station_name)) {
                         debugln("[UI] Station ID Change Detected. Initiating Mandatory Data Wipe...");
@@ -1577,43 +1616,52 @@ void lcdkeypad(void *pvParameters) {
                                    dd <= (mm == 2 && !((yy % 4 == 0 && yy % 100 != 0) || yy % 400 == 0) ? 28 : dim[mm - 1]);
                    if (!ok) {
                       strcpy(ui_data[FLD_DATE].bottomRow, "INVALID DATE    ");
-                      show_now = 1;
+                      draw_current_page();   // v7.07: the pause came before any drawing: never seen
                       vTaskDelay(2000 / portTICK_PERIOD_MS); // keep the message up, as the other fields do
                    } else {
+                      int hh, mi;
                       portENTER_CRITICAL(&rtcTimeMux);
                        current_day = dd; current_month = mm; current_year = yy;
+                       hh = current_hour; mi = current_min;
                        portEXIT_CRITICAL(&rtcTimeMux);
                       if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
-                         rtc.adjust(DateTime(current_year, current_month, current_day, current_hour, current_min, 0));
+                         const DateTime to(yy, mm, dd, hh, mi, 0);
+                         const long moved = (long)(to.unixtime() - rtc.now().unixtime());
+                         rtc.adjust(to);   // v7.07: the values typed, not the globals read again
                          xSemaphoreGive(i2cMutex);
+                         health_note_clock_change(moved);   // v7.07: as an SMS or network clock change
                       }
                    }
                 } else if (cur_fld_no == FLD_TIME) {
                    int hh, mi;
                    if (!(sscanf(input_buf, "%02d:%02d", &hh, &mi) == 2 && hh >= 0 && hh <= 23 && mi >= 0 && mi <= 59)) {
                       strcpy(ui_data[FLD_TIME].bottomRow, "INVALID TIME    "); // v7.03 (audit M-1)
-                      show_now = 1;
+                      draw_current_page();   // v7.07: see INVALID DATE
                       vTaskDelay(2000 / portTICK_PERIOD_MS); // keep the message up, as the other fields do
                    } else {
+                      int yy, mm, dd;
                       portENTER_CRITICAL(&rtcTimeMux);
                        current_hour = hh; current_min = mi;
+                       yy = current_year; mm = current_month; dd = current_day;
                        portEXIT_CRITICAL(&rtcTimeMux);
                       if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
-                         rtc.adjust(DateTime(current_year, current_month, current_day, current_hour, current_min, 0));
-                         record_hr = current_hour;
-                         record_min = (current_min / 15) * 15;
+                         const DateTime to(yy, mm, dd, hh, mi, 0);
+                         const long moved = (long)(to.unixtime() - rtc.now().unixtime());
+                         rtc.adjust(to);   // v7.07: the values typed, not the globals read again
+                         record_hr = hh;
+                         record_min = (mi / 15) * 15;
+                         xSemaphoreGive(i2cMutex);   // v7.07: the bus is not held while waiting for the file lock
+                         health_note_clock_change(moved);
                          // v5.70: Protect signature update with fsMutex
                          if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(5000)) == pdTRUE) {
                              File fileTemp4 = SPIFFS.open("/signature.txt", FILE_WRITE);
                              if (fileTemp4) {
-                                snprintf(signature, 17, "%04d-%02d-%02d,%02d:%02d", current_year, current_month, current_day, record_hr, record_min);
+                                snprintf(signature, 17, "%04d-%02d-%02d,%02d:%02d", yy, mm, dd, record_hr, record_min);
                                 fileTemp4.print(signature);
                                 fileTemp4.close();
                              }
                              xSemaphoreGive(fsMutex);
                          }
-                         rtcTimeChanged = true;
-                         xSemaphoreGive(i2cMutex);
                       }
                    }
                 }
@@ -1634,8 +1682,7 @@ void lcdkeypad(void *pvParameters) {
             cur_char_no = (cur_char_no - 1 + len) % len;
             if (cur_pos_no < 16) input_buf[cur_pos_no] = inpCharSet[ui_data[cur_fld_no].fieldType][cur_char_no];
           } else {
-            if (cur_fld_no == FLD_SD_FW) sd_fw_keypad_reset();   // v7.01: leaving it installs nothing
-            office_item_ask = 0;                                  // v7.06: leaving it changes nothing
+            ui_forget_pending();   // v7.07 (v7.01 SD FW, v7.06 OFFICE SETTINGS): leaving a field changes nothing
             int start_fld = cur_fld_no;
             do {
               cur_fld_no = (cur_fld_no + FLD_COUNT - 1) % FLD_COUNT;
