@@ -369,6 +369,167 @@ static int resend_range(uint64_t from, uint64_t to, int *skipped, int *failed) {
 // v7.06: one place for both ways in: an SMS from an office number (sms_run) and a signed command from the
 // office page (ota_esp.ino, through remote_change_run). What happened goes to out ("STN <id> ..."). True: done, or it
 // was so already.
+// ---------------------------------------------------------------- v7.07 the unit's own number
+// User, 18 Dec 2026: the office page did not know the units' mobile numbers, so SMS could not be tested or used.
+// SIM_NUMBER [<office number>] [<USSD code>] (office numbers, or signed from the office page):
+//   1. the number stored on the SIM (AT+CNUM, 3 s); many SIMs have none
+//   2. if not, and a USSD code was given: asked of the network (AT+CUSD, 20 s), the session always closed after
+//      (AT+CUSD=2). Not when roaming (may be charged); at most SIM_USSD_PER_DAY a day (NVS)
+//   3. a test SMS to the office number, only if it is one of this unit's office numbers
+// Answer: "STN <id> SIM <number> (SIM|USSD) ICCID <iccid> <operator>. TEST SMS SENT to <n>". A number found is kept in
+// NVS ("sim-num") with the ICCID it belongs to and sent with the status and the daily report (health_day.ino).
+// Nothing here can stop the slot: every wait has a limit, a failure only gives "NOT KNOWN".
+// REQUIRES: modemMutex held (send_sms, office_cmd_step). Both modems (A7672S, SIM7600).
+#include "sim_number.h"
+#define SIM_USSD_PER_DAY 3
+
+// The number kept for the SIM now in the unit, or false
+bool sim_number_known(char out[14]) {
+  out[0] = '\0';
+  if (strlen(cached_iccid) < 10) return false;
+  Preferences p;
+  if (!p.begin("sim-num", true)) return false;
+  char iccid[25] = "";
+  p.getString("iccid", iccid, sizeof(iccid));
+  p.getString("num", out, 14);
+  p.end();
+  if (strcmp(iccid, cached_iccid) != 0 || !out[0]) {
+    out[0] = '\0';
+    return false;
+  }
+  return true;
+}
+
+static void sim_number_keep(const char *num, char src) {
+  Preferences p;
+  if (!p.begin("sim-num", false)) return;
+  char iccid[25] = "", old[14] = "";
+  p.getString("iccid", iccid, sizeof(iccid));
+  p.getString("num", old, sizeof(old));
+  if (strcmp(iccid, cached_iccid) != 0 || strcmp(old, num) != 0) {   // written only when it changes
+    p.putString("iccid", cached_iccid);
+    p.putString("num", num);
+    p.putChar("src", src);
+  }
+  p.end();
+}
+
+// One more USSD try today? (counts it)
+static bool sim_ussd_allowed_today() {
+  int y, mo, d;
+  portENTER_CRITICAL(&rtcTimeMux);
+  y = current_year; mo = current_month; d = current_day;
+  portEXIT_CRITICAL(&rtcTimeMux);
+  const uint32_t today = (uint32_t)y * 10000u + mo * 100u + d;
+  Preferences p;
+  if (!p.begin("sim-num", false)) return false;
+  uint8_t n = p.getUInt("ud", 0) == today ? p.getUChar("un", 0) : 0;
+  const bool ok = n < SIM_USSD_PER_DAY;
+  if (ok) {
+    p.putUInt("ud", today);
+    p.putUChar("un", n + 1);
+  }
+  p.end();
+  return ok;
+}
+
+// The rest of the line that starts at tag, read into modem_response_buf (ms at most)
+static void sim_read_line_rest(const char *tag, unsigned long ms) {
+  size_t len = strlen(modem_response_buf);
+  const uint32_t t0 = millis();
+  while (millis() - t0 < ms) {
+    const char *p = strstr(modem_response_buf, tag);
+    if (p && strpbrk(p, "\r\n")) return;
+    while (SerialSIT.available() && len < sizeof(modem_response_buf) - 1) {
+      char c = SerialSIT.read();
+      modem_response_buf[len++] = c ? c : ' ';
+      modem_response_buf[len] = '\0';
+    }
+    esp_task_wdt_reset();
+    vTaskDelay(10 / portTICK_PERIOD_MS);
+  }
+}
+
+// Roaming (registration 5) on 2G/3G or LTE
+static bool sim_roaming() {
+  const char *ask[2] = {"AT+CREG?\r", "AT+CEREG?\r"};
+  const char *tag[2] = {"+CREG:", "+CEREG:"};
+  for (int i = 0; i < 2; i++) {
+    SerialSIT.print(ask[i]);
+    if (!waitForResponse("OK", 2000)) continue;
+    const char *p = strstr(modem_response_buf, tag[i]);
+    int n = -1, stat = -1;
+    if (p && sscanf(p + strlen(tag[i]), " %d,%d", &n, &stat) == 2 && stat == 5) return true;
+  }
+  return false;
+}
+
+static bool sim_number_find(const char *arg, char *out, size_t osz) {
+  const char *stn = sms_stn();
+  char office[11], ussd[21];
+  if (!sim_arg_parse(arg, office, ussd)) {
+    snprintf(out, osz, "STN %s NOT DONE: use SIM_NUMBER [office number] [USSD code like *1#]", stn);
+    return false;
+  }
+  char nums[SMS_OFFICE_MAX][11];
+  office_load(nums);
+  if (office[0] && !office_has(nums, office)) {   // checked first: nothing is done for a wrong number
+    snprintf(out, osz, "STN %s NOT DONE: %s is not an office number", stn, office);
+    return false;
+  }
+  if (strlen(cached_iccid) < 10) get_ccid(cached_iccid, sizeof(cached_iccid));
+  char num[14] = "";
+  char src = 0;
+  const char *why = "";
+  SerialSIT.print("AT+CNUM\r");
+  if (waitForResponse("OK", 3000) && sim_cnum_pick(modem_response_buf, num)) src = 'S';
+  if (!src && !ussd[0]) why = "none on SIM, no USSD code";
+  if (!src && ussd[0]) {
+    if (sim_roaming()) {
+      why = "none on SIM, roaming: no USSD";
+    } else if (!sim_ussd_allowed_today()) {
+      why = "none on SIM, USSD 3 a day used";
+    } else {
+      char cmd[48], text[180];
+      int m = -1;
+      snprintf(cmd, sizeof(cmd), "AT+CUSD=1,\"%s\",15\r", ussd);
+      debugf("[SIM] USSD %s\n", ussd);
+      SerialSIT.print(cmd);
+      const bool got = waitForResponse("+CUSD:", 20000);
+      if (got) sim_read_line_rest("+CUSD:", 3000);
+      const bool have_text = got && sim_cusd_text(modem_response_buf, text, sizeof(text), &m);
+      if (have_text) debugf("[SIM] USSD answer (%d): %s\n", m, text);
+      SerialSIT.print("AT+CUSD=2\r");   // always: a menu left open would hold the next USSD and some modems' SMS
+      waitForResponse("OK", 2000);
+      if (have_text && sim_number_pick(text, num)) {
+        src = 'U';
+      } else {
+        why = !got ? "none on SIM, no USSD answer" : m == 4 ? "none on SIM, USSD not supported"
+              : have_text ? "none on SIM, no number in USSD answer" : "none on SIM, USSD gave no text";
+      }
+    }
+  }
+  if (src) sim_number_keep(num, src);
+  int l;
+  if (src) {
+    l = snprintf(out, osz, "STN %s SIM %s (%s)", stn, num, src == 'S' ? "SIM" : "USSD");
+  } else {
+    char kept[14];
+    l = sim_number_known(kept) ? snprintf(out, osz, "STN %s SIM %s (KEPT)", stn, kept)
+                               : snprintf(out, osz, "STN %s SIM NOT KNOWN (%s)", stn, why);
+  }
+  if (l > 0 && (size_t)l < osz) l += snprintf(out + l, osz - l, " ICCID %s %.12s", cached_iccid[0] ? cached_iccid : "?", carrier);
+  bool ok = true;
+  if (office[0]) {
+    char t[120];
+    snprintf(t, sizeof(t), "STN %s TEST SMS from this unit's SIM. Reply VARSHA GET_STATUS to test SMS", stn);
+    ok = sms_send_text(office, t, 60000);
+    if (l > 0 && (size_t)l < osz) snprintf(out + l, osz - l, ok ? ". TEST SMS SENT to %s" : ". TEST SMS FAILED to %s", office);
+  }
+  return ok;
+}
+// ---------------------------------------------------------------- end of v7.07 the unit's own number
+
 static bool cmd_change(sms_cmd_t cmd, const char *arg, char *out, size_t osz) {
   const char *stn = sms_stn();
   bool done = false;
@@ -633,6 +794,9 @@ static bool cmd_change(sms_cmd_t cmd, const char *arg, char *out, size_t osz) {
     }
     break;
   }
+  case SMS_CMD_SIM_NUMBER:   // v7.07
+    done = sim_number_find(arg, out, osz);
+    break;
   default:
     snprintf(out, osz, "STN %s UNKNOWN COMMAND", stn);
     break;
@@ -754,6 +918,7 @@ static void sms_run(sms_in_t *m) {
   case SMS_CMD_RESTART:
   case SMS_CMD_SET_RF_RES:
   case SMS_CMD_RESEND:
+  case SMS_CMD_SIM_NUMBER:
     cmd_change(cmd, arg, out, osz);   // v7.06: shared with the office page
     break;
   default:

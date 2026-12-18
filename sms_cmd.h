@@ -38,7 +38,8 @@ typedef enum {
     SMS_CMD_RESTART,        /* Restart after this slot's commands */
     SMS_CMD_SET_RF_RES,     /* SET_RF_RES 0.25 | 0.5: records wiped, then a restart */
     SMS_CMD_SET_SERVER_1,   /* SET_SERVER_1 host=..;port=..[;path=/..][;key=..], or OFF for the built-in one */
-    SMS_CMD_RESEND          /* RESEND <from> [<to>], each YYYYMMDDHHMM: those records are sent once more */
+    SMS_CMD_RESEND,         /* RESEND <from> [<to>], each YYYYMMDDHHMM: those records are sent once more */
+    SMS_CMD_SIM_NUMBER      /* 7.07: SIM_NUMBER [<office number>] [<USSD code>]: the unit's own number, a test SMS */
 } sms_cmd_t;
 /* RESEND: the two record times as numbers (202612162230). One time: that record alone. At most 24 hours. */
 bool sms_parse_range(const char *arg, uint64_t *from, uint64_t *to);

@@ -1049,6 +1049,7 @@ void office_cmd_step(int slot) {
         char host_now[sizeof(ota_srv_host)];
         snprintf(host_now, sizeof(host_now), "%s", ota_server_host());
         const int port_now = ota_server_port();
+        if (strncmp(text, "SIM_NUMBER", 10) == 0) ota_sock_close();   // v7.07: USSD and SMS want the modem to themselves
         office_set_run(id, at, text, path, sizeof(path));
         snprintf(ota_srv_host, sizeof(ota_srv_host), "%s", host_now);
         ota_srv_port = port_now;

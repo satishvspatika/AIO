@@ -222,6 +222,8 @@ int main(void)
         T(P("varsha set_rf_res=0.5", "0.5") == SMS_CMD_SET_RF_RES && sms_cmd_needs_office(SMS_CMD_SET_RF_RES));
         T(P("VARSHA RESEND 202612162230 202612162245", "202612162230 202612162245") == SMS_CMD_RESEND);
         T(sms_cmd_needs_office(SMS_CMD_RESEND));
+        T(P("VARSHA SIM_NUMBER 9980945474 *1#", "9980945474 *1#") == SMS_CMD_SIM_NUMBER);   /* 7.07 */
+        T(P("varsha sim_number", "") == SMS_CMD_SIM_NUMBER && sms_cmd_needs_office(SMS_CMD_SIM_NUMBER));
         T(sms_parse_rf_res("0.25") == 25 && sms_parse_rf_res("0.5") == 50 && sms_parse_rf_res(".50") == 50);
         T(!sms_parse_rf_res("") && !sms_parse_rf_res("0.2") && !sms_parse_rf_res("5") && !sms_parse_rf_res("0.5x"));
         T(sms_parse_range("202612162230", &a, &b) && a == 202612162230ULL && b == a);

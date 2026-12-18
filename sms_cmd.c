@@ -71,6 +71,7 @@ static const cmd_name_t s_names[] = {
     { "RESTART",         SMS_CMD_RESTART },
     { "SET_RF_RES",      SMS_CMD_SET_RF_RES },
     { "RESEND",          SMS_CMD_RESEND },
+    { "SIM_NUMBER",      SMS_CMD_SIM_NUMBER },
 };
 
 /* The command word at p (letters, digits, _), matched whole against the table */
@@ -165,6 +166,7 @@ bool sms_cmd_needs_office(sms_cmd_t cmd)
     case SMS_CMD_RESTART:
     case SMS_CMD_SET_RF_RES:
     case SMS_CMD_RESEND:
+    case SMS_CMD_SIM_NUMBER:   /* 7.07: sends an SMS, may dial a USSD code */
         return true;
     default:
         return false;

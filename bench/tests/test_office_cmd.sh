@@ -92,6 +92,24 @@ want "one batch" '^3\|1$' "$(db "select count(*),count(distinct batch) from comm
 want "history: one line" '3 stations' "$(curl -s -b "$J" "$U/cmd/live?f=waiting")"; b=$(db 'select max(batch) from commands')
 want "history: opened" 's\?k=E002002' "$(curl -s -b "$J" "$U/cmd/live?o=$b")"; want "history: one station found" '002003' "$(curl -s -b "$J" "$U/cmd/live?q=2003")"; not "history: others not shown" '002001' "$(curl -s -b "$J" "$U/cmd/live?q=2003" | sed 's/"seen".*//')"
 want "cancel all waiting" 'Cancelled for 3 stations' "$(post /cmd/cancel -d batch=$b)"; want "cancel 0 refused" 'no such command' "$(post /cmd/cancel -d batch=0)"
+# 18 Dec 2026: SIM number and test SMS
+want "sim: bad USSD code refused" 'USSD code: starts' "$(ch SIM_NUMBER -d num=9980945474 --data-urlencode 'ussd=*1#;ATD')"
+want "sim: bad office number refused" 'Office number for the test SMS' "$(ch SIM_NUMBER -d num=12345)"
+ch SIM_NUMBER -d num=+91-9980945474 --data-urlencode 'ussd=*1#' > /dev/null
+want "sim: sent as text" '^SIM_NUMBER 9980945474 \*1#$' "$(db "select arg from commands where cmd='SIM_NUMBER'")"
+out=$("$T/oc" $P follow 1); want "sim: runs signed" '^RUN SIM_NUMBER 9980945474 \*1#$' "$out"; want "sim: socket closed first" '^SOCK CLOSED$' "$out"
+want "sim: number stored" '^9480012345\|USSD\|89917190324928135642$' "$(db "select mobile,mobile_src,iccid from stations where key='$K'")"
+pg=$(curl -s -b "$J" "$U/s?k=$K"); want "sim: shown on the station page" '9480012345</b> <span class=.mute.>asked of the network' "$pg"
+want "sim: found by number" "s\?k=$K" "$(curl -s -b "$J" -o /dev/null -w '%{redirect_url}' "$U/find?q=94800123")"
+want "sim: found by ICCID" "s\?k=$K" "$(curl -s -b "$J" -o /dev/null -w '%{redirect_url}' "$U/find?q=8991719032492813")"
+want "sim: typed number refused" 'Not saved' "$(post /station/mobile -d key=$K -d mobile=12345)"
+want "sim: typed number saved" 'mobile number saved' "$(post /station/mobile -d key=$K --data-urlencode 'mobile=+91 70123 45678')"
+want "sim: typed" '^7012345678\|typed$' "$(db "select mobile,mobile_src from stations where key='$K'")"
+curl -s "$U/lpc/check?id=$K&p=11&cc=00000000&v=7.07&c=AAAA1111&s=0&t=00000000&w=0&bv=4.0&sim=89911111111111111111" > /dev/null
+want "sim: new SIM clears the old number" '^\|89911111111111111111$' "$(db "select mobile,iccid from stations where key='$K'")"
+want "sim: SIM change in the events" 'SIM changed' "$(db "select text from events order by id desc limit 3")"
+curl -s "$U/lpc/check?id=$K&p=11&cc=00000000&v=7.07&c=AAAA1111&s=0&t=00000000&w=0&bv=4.0&sim=89911111111111111111&mob=5754100012345" > /dev/null
+want "sim: M2M number from the report" '^5754100012345\|unit$' "$(db "select mobile,mobile_src from stations where key='$K'")"
 # 18 Dec 2026 office page safety
 code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
 want "post without the form token refused" '^403$' "$(code -b "$J" "$U/cmd" -d "stn=$K" -d cmd=STATUS)"

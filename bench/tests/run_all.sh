@@ -24,6 +24,7 @@ run fault_guard   "$CC test_fault_guard.c -o $T/c && $T/c"
 run keep_state    "$CC test_keep_state.c -o $T/d && $T/d"
 for s in 0 1 2 3; do run last_record_S$s "$CC -DSYSTEM=$s test_last_record.c -o $T/e$s && $T/e$s"; done
 run sd_search     "$CC test_sd_search.c -o $T/f && $T/f"
+run sim_number    "$CC test_sim_number.c -o $T/p && $T/p"
 run ulp_rain      "cc -Iulpstub -I$H/ulp/ulp_fsm/include -I$H/ulp/ulp_common/include -I$R test_ulp_rain.c -o $T/g && $T/g"
 run cipopen       "$CX test_cipopen.cpp -o $T/h && $T/h"
 run gprs_bat      "$CX test_gprs_bat.cpp -o $T/i && $T/i"

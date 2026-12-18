@@ -778,6 +778,7 @@ void prepare_data_and_send();
 
 // GPRS Helpers (gprs_helpers.ino)
 void get_ccid(char *out, size_t maxLen);
+bool sim_number_known(char out[14]);   // v7.07: the number kept for the SIM in the unit (sms_remote.ino)
 bool load_apn_config(const char* current_ccid, char *target_apn, size_t max_len);
 void save_apn_config(const char* apn, const char* ccid);
 bool verify_bearer_or_recover();

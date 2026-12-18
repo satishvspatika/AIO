@@ -240,6 +240,10 @@ static void health_append_now(char *out, size_t n) {
   if (signal_strength < 0 && signal_strength > -120) hd_addf(out, n, "sig", "%d", (int)signal_strength);
   hd_add(out, n, "net", isLTE ? "4" : "2");
   if (carrier[0]) hd_add(out, n, "op", carrier);
+  // v7.07: the SIM in the unit and its number when known (SIM_NUMBER), for the office page
+  if (strlen(cached_iccid) >= 10) hd_add(out, n, "sim", cached_iccid);
+  char mob[14];
+  if (sim_number_known(mob)) hd_add(out, n, "mob", mob);
   hd_addf(out, n, "q", "%d", get_total_backlogs(false));
   hd_add(out, n, "sd", sd_card_ok ? "1" : "0");
   hd_addf(out, n, "rst", "%u", hd_rst);

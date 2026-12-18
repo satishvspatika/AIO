@@ -43,10 +43,16 @@ struct Preferences {
 static char ota_srv_host[48] = ""; static int ota_srv_port = 0;
 static std::string saved_host = "devctl.spatika.net";   // what NVS holds
 static int runs = 0;
+static int sock_open_now();
 static bool remote_change_run(const char *text, char *out, size_t n) {
   runs++;
   printf("RUN %s\n", text);
   if (!strncmp(text, "SET_OTA_SERVER ", 15)) { saved_host = std::string(text + 15, strcspn(text + 15, " ")); ota_srv_port = 0; }
+  if (!strncmp(text, "SIM_NUMBER", 10)) {   // v7.07: as sim_number_find answers
+    printf("SOCK %s\n", sock_open_now() ? "OPEN" : "CLOSED");
+    snprintf(out, n, "STN 001982 SIM 9480012345 (USSD) ICCID 89917190324928135642 BSNL. TEST SMS SENT to 9980945474");
+    return true;
+  }
   snprintf(out, n, "STN 001982 DID %s & 100%% +/ok", text);
   return strstr(text, "DEL_NUM") == nullptr;
 }
@@ -81,6 +87,7 @@ static int ota_server_port() { ota_server_host(); return ota_srv_port; }
 static int sms_office_number_count() { return 5; }
 static void ota_server_note(bool ok) { printf("NOTE %d\n", ok); }   // v7.06: once a step, before any command runs
 static void ota_sock_close() { sock_open = 0; }
+static int sock_open_now() { return sock_open; }
 static bool get_gps_coordinates(bool) {
   if (sock_open) { printf("FAIL: location asked with the office socket open\n"); exit(1); }
   if (gps_ok) { lati = 12.97160; longi = 77.59460; }
