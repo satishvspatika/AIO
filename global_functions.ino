@@ -1161,8 +1161,6 @@ void reset_all_diagnostics() {
   diag_http_success_count_prev = 0;
   diag_http_retry_count = 0;
   diag_http_retry_count_prev = 0;
-  diag_ftp_success_count = 0;
-  diag_ftp_success_count_prev = 0;
 
   // Registration metrics
   diag_consecutive_reg_fails = 0;
@@ -1220,7 +1218,6 @@ void reset_all_diagnostics() {
   diag_last_rollover_day = -1;
   diag_http_success_count = 0;
   diag_http_retry_count = 0;
-  diag_ftp_success_count = 0;
   diag_http_present_fails = 0;
   diag_http_cum_fails = 0;
   diag_cum_fail_reset_month = -1;

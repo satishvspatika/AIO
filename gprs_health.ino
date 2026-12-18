@@ -1002,10 +1002,7 @@ void prepare_and_send_status(char *gsm_no, bool alreadyLocked) {
 #endif
   }
 
-  if (firmwareUpdated == 1) {
-    strcpy(msg_type, "FW-UPD");
-    firmwareUpdated = 0;
-  } else if (send_status == 1 || sync_mode == eSMSStart) { // SMS trigger from LCD SEND_STATUS
+  if (send_status == 1 || sync_mode == eSMSStart) { // SMS trigger from LCD SEND_STATUS
     send_status = 0;
     strcpy(msg_type, "STATUS-F");
   } else {

@@ -123,25 +123,9 @@ void prepare_data_and_send() {
     debugln("*********  Sending Current data to main server... ***********");
     debugln();
     snprintf(temp_file, sizeof(temp_file), "%s", cur_file);
-
-  } else if (data_mode == eClosingData) {
-
-    debugln();
-    debugln("*********  Sending PREVIOUS day's last_data/8:30am data to main "
-            "server... ***********");
-    debugln();
-    previous_rfclose_day = rf_cls_dd;
-    previous_rfclose_month = rf_cls_mm;
-    previous_rfclose_year = rf_cls_yy;
-    previous_date(
-        &previous_rfclose_day, &previous_rfclose_month,
-        &previous_rfclose_year); // to ge the previous rf_close_date file
-    snprintf(temp_file, sizeof(temp_file), "/%s_%04d%02d%02d.txt", station_name,
-             previous_rfclose_year, previous_rfclose_month,
-             previous_rfclose_day);
   }
 
-  if (data_mode == eCurrentData || data_mode == eClosingData) {
+  if (data_mode == eCurrentData) {
     // v5.83 Hardening: Zero out the payload buffer BEFORE file read
     // to prevent stale RAM data from leaking if a file read fails.
     memset(gprs_payload, 0, sizeof(gprs_payload));
@@ -391,11 +375,6 @@ void prepare_data_and_send() {
     portEXIT_CRITICAL(&syncMux);
     success_count = 0;
     return;
-  }
-
-  if (data_mode == eClosingData) {
-    temp_hr = 8;
-    temp_min = 30;
   }
 
   // Create trimmed station name for URL
@@ -1191,18 +1170,11 @@ void send_http_data() {
   }
 
   // v5.55: PREPARE URL (Zero-Gap Prep)
-  char fallbackUrl[150] = {0};
   if (strcmp(httpSet[http_no].Port, "80") == 0) {
-    snprintf(fallbackUrl, sizeof(fallbackUrl),
-             "http://%s%s", httpSet[http_no].IP,
-             httpSet[http_no].Link);
     snprintf(httpPostRequest, sizeof(httpPostRequest),
              "http://%s%s", domain,
              httpSet[http_no].Link);
   } else {
-    snprintf(fallbackUrl, sizeof(fallbackUrl),
-             "http://%s:%s%s", httpSet[http_no].IP,
-             httpSet[http_no].Port, httpSet[http_no].Link);
     snprintf(httpPostRequest, sizeof(httpPostRequest),
              "http://%s:%s%s", domain,
              httpSet[http_no].Port, httpSet[http_no].Link);
@@ -1261,17 +1233,6 @@ void send_http_data() {
 
   // PDP context checked via AT+CGACT and AT+CGPADDR above
 
-  // v5.55: SMART DNS FALLBACK (Fast-Track)
-  bool forceDnsRetry =
-      (diag_http_success_count % 10 == 0) || (diag_consecutive_http_fails == 1);
-
-  if (dns_fallback_active && strcmp(cached_server_domain, domain) == 0 &&
-      !forceDnsRetry) {
-    debugf("[GPRS] Smart Fallback ACTIVE. Bypassing DNS trials for %s\n",
-           domain);
-    strncpy(httpPostRequest, fallbackUrl, sizeof(httpPostRequest) - 1);
-    httpPostRequest[sizeof(httpPostRequest) - 1] = '\0';
-  }
   // v6.33: Removed legacy AT+CDNSGIP manual resolution attempt on consecutive fails.
   // AT+CDNSGIP generates asynchronous/error responses on A7672S that pollute UART buffers
   // and trigger DOWNLOAD prompt timeouts on subsequent AT+HTTPDATA commands.

@@ -314,7 +314,6 @@ extern volatile bool gprs_pdp_ready;
 extern SafeRTC rtc; // v7.06: sets itself up on first use (safe_rtc.h)
 extern char modem_response_buf[2048]; // v6.0 Zero-Heap GPRS Buffer
 extern char gprs_payload[2048];       // v6.0 Transmission Payload Buffer (Standardized v5.82 (Golden Master))
-extern int gprs_payload_len;
 
 extern portMUX_TYPE timerMux2;
 extern portMUX_TYPE windMux;
@@ -421,7 +420,7 @@ extern bool
     http_ready; // v5.42: Tracks HTTPINIT success; defined in gprs_core.ino
 extern int ota_fail_count;
 extern char ota_fail_reason[48];
-extern char cur_file[32], unsent_file[32], new_file[32], temp_file[50];
+extern char cur_file[32], unsent_file[32], temp_file[50];
 extern char station_name[16];
 extern char last_fw_ver[32]; // v5.87: Standardized to [32]
 extern char ftp_station[16];  // v5.86: RESTORED
@@ -464,7 +463,7 @@ extern RTC_DATA_ATTR double lati, longi;
 extern RTC_DATA_ATTR double gps_latitude, gps_longitude;
 extern RTC_DATA_ATTR int gps_fix_dd, gps_fix_mm, gps_fix_yy;
 
-extern char httpPostRequest[256], httpContent[12];
+extern char httpPostRequest[256];
 extern char append_text[160], store_text[160], ftpappend_text[160];
 extern int cur_mode;
 extern int cur_fld_no;
@@ -477,13 +476,8 @@ extern char http_data[350];
 extern char sample_cum_rf[10], sample_inst_rf[10], sample_temp[10],
     sample_hum[10], sample_avgWS[10], sample_WD[10], sample_bat[10],
     ftpsample_avgWS[10], ftpsample_cum_rf[10];
-extern char ht_data[80]; // AG1
 extern char apn_str[32]; // v5.75: Expanded from 20 to 32 (M-03 fix)
 extern char reg_status[16];
-extern char *reg_status_ptr;
-extern char reg_val[3];
-extern char rssi_resp[10];
-extern uint8_t rssi_val;
 extern RTC_DATA_ATTR char carrier[32]; // v5.75: Expanded from 20 to 32 (M-03 fix)
 extern RTC_DATA_ATTR char sim_number[20];
 extern RTC_DATA_ATTR char sim_msisdn[25];
@@ -525,7 +519,6 @@ extern RTC_DATA_ATTR bool last_http_ok;
 extern RTC_DATA_ATTR int last_http_ok_slot; // v5.72: Stale bearer detection
 extern RTC_DATA_ATTR int
     last_unsent_sampleNo; // v5.72: Dedup guard for unsent.txt
-extern RTC_DATA_ATTR int gprs_2g_slots_count;
 extern RTC_DATA_ATTR int low_bat_skip_count;
 extern RTC_DATA_ATTR volatile int diag_http_zombie_count;
 extern RTC_DATA_ATTR bool
@@ -571,7 +564,6 @@ extern RTC_DATA_ATTR int diag_net_data_count_prev;
 extern RTC_DATA_ATTR int diag_last_rollover_day;
 
 extern RTC_DATA_ATTR uint32_t diag_http_time_total;
-extern RTC_DATA_ATTR uint32_t diag_ftp_time_total;
 extern RTC_DATA_ATTR uint32_t diag_sent_mask_cur[3];
 extern RTC_DATA_ATTR uint32_t diag_sent_mask_prev[3];
 extern RTC_DATA_ATTR int diag_http_success_count;
@@ -579,8 +571,6 @@ extern RTC_DATA_ATTR int diag_http_success_count_prev;
 // v7.53: Retry / FTP success counters (separate from primary current-slot)
 extern RTC_DATA_ATTR int diag_http_retry_count;
 extern RTC_DATA_ATTR int diag_http_retry_count_prev;
-extern RTC_DATA_ATTR int diag_ftp_success_count;
-extern RTC_DATA_ATTR int diag_ftp_success_count_prev;
 extern RTC_DATA_ATTR char diag_reg_fail_type[16];
 extern RTC_DATA_ATTR char diag_http_fail_reason[16];
 
@@ -629,7 +619,6 @@ extern RTC_DATA_ATTR int current_year, current_month, current_day, current_hour,
     current_min, current_sec, previous_min, record_hr, record_min,
     previous_rfclose_year, previous_rfclose_month, previous_rfclose_day,
     calib_year, calib_month, calib_day, calib_sts;
-extern RTC_DATA_ATTR int firmwareUpdated;
 extern RTC_DATA_ATTR int last_processed_sample_idx;
 extern RTC_DATA_ATTR int heal_undelivered_slots;
 extern RTC_DATA_ATTR int trial_missed_slots;
@@ -684,8 +673,6 @@ extern unsigned long last_nuvoton_power_off_time;
 
 extern char rf_str[10], calib_rf[10], temp_str[16], hum_str[16],
     windSpeedInst_str[16], prevWindSpeedAvg_str[7], windDir_str[16];
-extern char date_now[11];
-extern char time_now[6];
 
 // FTP
 // const char* ftpServer = "ftp.spatika.net";

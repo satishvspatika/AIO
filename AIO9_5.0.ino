@@ -35,7 +35,6 @@ static void crash_loop_rest(); // v7.04 (defined at the end of this file)
 RTC_NOINIT_ATTR static fault_guard_t fault_guard; // v7.06
 
 
-const int chipSelect = SS;
 bool ws_ok = true;
 volatile bool wd_ok = true; // WD sensor wired on all KSNDMC_TWS field units
 
@@ -91,13 +90,10 @@ volatile int gprs_mode = eGprsInitial;
 volatile int data_mode = eCurrentData;
 volatile int sampleNo = 0;
 int rf_cls_dd = 0, rf_cls_mm = 0, rf_cls_yy = 0;
-int rf_cls_ram_dd = 0, rf_cls_ram_mm = 0, rf_cls_ram_yy = 0;
-int time_to_sleep = 0;
 
 // v5.66: Global String Buffers (Moved from globals.h)
 char cur_file[32] = "";
 char unsent_file[32] = "";
-char new_file[32] = "";
 char temp_file[50] = "";
 char station_name[16] = "";
 char calib_state[5] = "";
@@ -140,7 +136,6 @@ void set_sys_status(const char *status) {
 }
 #endif
 char httpPostRequest[256] = "";
-char httpContent[12] = "";
 char append_text[160] = "";
 char store_text[160] = "";
 char ftpappend_text[160] = "";
@@ -148,7 +143,6 @@ char ftp_station[16] = "";
 SensorData latestSensorData; // Global sensor data anchor
 
 // v5.66: Remaining Hoisted Definitions (System State Restoration)
-char *startptr = NULL;
 int send_status = 0;
 bool valid_dt = false, valid_time = false;
 size_t len = 0;
@@ -157,19 +151,11 @@ char http_data[350] = "";
 char sample_cum_rf[10], sample_inst_rf[10], sample_temp[10], sample_hum[10],
     sample_avgWS[10], sample_WD[10], sample_bat[10], ftpsample_avgWS[10],
     ftpsample_cum_rf[10];
-char ht_data[80] = ""; 
  // v5.75: apn_str and carrier relocated to block below with 32-char expansion
  
  char reg_status[16] = "";
 char modem_response_buf[2048] = {0}; // v6.0 Fixed Modem Response Buffer
 char gprs_payload[2048] = {0};       // v6.0 Transmission Payload Buffer (Standardized v5.82 (Golden Master))
-int gprs_payload_len = 0;
-char *reg_status_ptr = NULL;
-char reg_val[3] = "";
-char rssi_resp[10] = "";
-uint8_t rssi_val = 0;
-char date_now[11] = "";
-char time_now[6] = "";
 int ULP_WAKEUP_TC = WIND_SAMPLING_US;
 float rf_value = 0, current_rf_value = 0, calib_rf_float = 0;
 int rf_res_edit_state = 0;
@@ -323,15 +309,12 @@ RTC_DATA_ATTR int diag_net_data_count_prev = 0;
 RTC_DATA_ATTR int diag_last_rollover_day = -1;
 
 RTC_DATA_ATTR uint32_t diag_http_time_total = 0;
-RTC_DATA_ATTR uint32_t diag_ftp_time_total = 0;
 RTC_DATA_ATTR uint32_t diag_sent_mask_cur[3] = {0, 0, 0};
 RTC_DATA_ATTR uint32_t diag_sent_mask_prev[3] = {0, 0, 0};
 RTC_DATA_ATTR int diag_http_success_count = 0;
 RTC_DATA_ATTR int diag_http_success_count_prev = 0;
 RTC_DATA_ATTR int diag_http_retry_count = 0;
 RTC_DATA_ATTR int diag_http_retry_count_prev = 0;
-RTC_DATA_ATTR int diag_ftp_success_count = 0;
-RTC_DATA_ATTR int diag_ftp_success_count_prev = 0;
 RTC_DATA_ATTR char diag_reg_fail_type[16] = "NONE";
 RTC_DATA_ATTR char diag_http_fail_reason[16] = "NONE";
 
@@ -356,7 +339,6 @@ RTC_DATA_ATTR int current_year = 0, current_month = 0, current_day = 0, current_
     current_min = 0, current_sec = 0, previous_min = -1, record_hr = -1, record_min = -1,
     previous_rfclose_year = 0, previous_rfclose_month = 0, previous_rfclose_day = 0,
     calib_year = 0, calib_month = 0, calib_day = 0, calib_sts = 0;
-RTC_DATA_ATTR int firmwareUpdated = 0;
 RTC_DATA_ATTR int last_processed_sample_idx = -1;
 RTC_DATA_ATTR bool fresh_boot_check_done = false;
 RTC_DATA_ATTR bool apn_saved_this_sim = false;
@@ -376,7 +358,6 @@ RTC_DATA_ATTR bool pending_manual_status = false;
 RTC_DATA_ATTR bool pending_manual_gps = false;
 RTC_DATA_ATTR int last_successful_cnmp = 38; // v6.40: 38=LTE Preferred, 13=GSM
 RTC_DATA_ATTR bool last_http_ok = false;    // v5.84: Skip IP check if last slot worked
-RTC_DATA_ATTR int gprs_2g_slots_count = 0; // v5.84: Self-recovering 'Peeking' for LTE
 RTC_DATA_ATTR int low_bat_skip_count = 0;   // v5.85: P6 - counts skipped slots
 RTC_DATA_ATTR volatile bool low_bat_mode_active = false; // v5.85: Tracking flag
 RTC_DATA_ATTR volatile int diag_http_zombie_count = 0;    // REL-C01: Missing Definition Fixed 
@@ -1995,9 +1976,7 @@ void loop() {
     // Double-check the system hasn't just woken up in the last microsecond
     vTaskDelay(50 / portTICK_PERIOD_MS);
     
-    // v5.78 Hardening: Consolidate Ghost-UI detection (Modem noise on GPIO 27)
-    // v5.79: check for last_key_time and protect calibration to survive non-interactive sessions
-    bool uiIsGhosting = (wakeup_reason_is != ext0 && lcdkeypad_start == 1 && !manualTaskActive && (millis() - last_key_time > 60000) && millis() > 60000);
+    // v7.07: uiIsGhosting from above (it was worked out a second time here)
 
     // v5.70: Catch any state changes during the 50ms yield (e.g. OTA started).
     bool sys_busy = false;

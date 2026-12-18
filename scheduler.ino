@@ -901,7 +901,6 @@ void scheduler(void *pvParameters) {
 
           diag_http_success_count_prev = diag_http_success_count;
           diag_http_retry_count_prev = diag_http_retry_count;
-          diag_ftp_success_count_prev = diag_ftp_success_count;
           diag_backlog_total_prev = diag_backlog_total;
           diag_reg_count = 0;
           diag_reg_worst = 0;
@@ -909,7 +908,6 @@ void scheduler(void *pvParameters) {
           diag_pd_count = 0;
           diag_ndm_count = 0;
           diag_http_time_total = 0;
-          diag_ftp_time_total = 0;
           diag_daily_http_fails = 0;
           diag_backlog_total = 0;
           diag_rejected_count =
@@ -921,7 +919,6 @@ void scheduler(void *pvParameters) {
           diag_net_data_count = 0;
           diag_http_success_count = 0;
           diag_http_retry_count = 0;
-          diag_ftp_success_count = 0;
           diag_reg_time_total = 0;
           diag_stored_apn_fails = 0;
 

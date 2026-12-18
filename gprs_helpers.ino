@@ -776,7 +776,6 @@ void modem_cache_clear() {
   apn_saved_this_sim = false;
   isLTE = false;
   last_successful_cnmp = 38;
-  gprs_2g_slots_count = 0;
   last_http_ok = false;
   last_http_ok_slot = -1;
 }
