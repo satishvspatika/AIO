@@ -485,7 +485,14 @@ static bool cmd_change(sms_cmd_t cmd, const char *arg, char *out, size_t osz) {
     char nums[SMS_OFFICE_MAX][11];
     office_load(nums);
     char num[11];
-    if (!sms_number_last10(arg, num)) {
+    // v7.07: one number only: "ADD_NUM 9980945474 2" took the last 10 of all digits (8094547472)
+    int ndig = 0;
+    bool one_number = true;
+    for (const char *c = arg; *c; c++) {
+      if (*c >= '0' && *c <= '9') ndig++;
+      else if (*c != '+' && *c != ' ' && *c != '-') one_number = false;
+    }
+    if (!one_number || ndig < 10 || ndig > 13 || !sms_number_last10(arg, num)) {
       snprintf(out, osz, "STN %s NUMBER NOT CHANGED: give 10 digits", stn);
       break;
     }
@@ -695,10 +702,12 @@ static void sms_run(sms_in_t *m) {
     get_lat_long_date_time(m->from, true);
     return;
   case SMS_CMD_GET_CONFIG:
-    snprintf(out, osz, "STN %s %s FW %s MODE %d S2 %.40s%s%.30s NUMS %d OTA %.30s:%d%s", stn, UNIT, FIRMWARE_VERSION,
+    // v7.07: SENDING STOPPED first: at the end it was the part cut off at 160 characters
+    snprintf(out, osz, "STN %s%s %s FW %s MODE %d S2 %.40s%s%.30s NUMS %d OTA %.30s:%d", stn,
+             live_post_muted ? " SENDING STOPPED" : "", UNIT, FIRMWARE_VERSION,
              server_mode, secondaryServer.serverName[0] ? secondaryServer.serverName : "NONE",
              secondaryServer.serverName[0] ? ":" : "", secondaryServer.serverName[0] ? secondaryServer.Port : "",
-             office_count(nums), ota_server_host(), ota_server_port(), live_post_muted ? " SENDING STOPPED" : "");
+             office_count(nums), ota_server_host(), ota_server_port());
     break;
   case SMS_CMD_SET_TIME: {
     // Only a fresh one: an SMS can wait hours, and an old time moves the clock back over slots

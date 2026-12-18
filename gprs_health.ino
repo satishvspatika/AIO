@@ -1392,7 +1392,8 @@ bool server2_save(const char *host, uint16_t port, const char *path, const char 
     prefs.putString("host", host);
     prefs.putString("port", port_s);
     prefs.putString("path", path ? path : "");
-    prefs.putString("key", key ? key : "");
+    // v7.07: no key given keeps the old one, in NVS too (RAM kept it, NVS got "": another key after a restart)
+    prefs.putString("key", (key && key[0]) ? key : secondaryServer.Key);
     prefs.end();
     snprintf(secondaryServer.serverName, sizeof(secondaryServer.serverName), "%s", host);
     snprintf(secondaryServer.IP, sizeof(secondaryServer.IP), "%s", host);

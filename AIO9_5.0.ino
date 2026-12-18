@@ -2006,7 +2006,9 @@ void loop() {
         // v5.85: Final Safety Valve — Forced Duty Cycle Cap to protect battery.
         // Set to exactly 5 minutes 15 seconds (315000ms) to safely align with the 5-minute RF Calibration test.
         bool awake_cap_reached = (millis() > 315000); // 5 mins 15 secs absolute max
-        bool idle_cap_reached = (millis() - last_activity_time > 180000); // 3 mins idle
+        // v7.07: idle = no key for 3 minutes (last_activity_time is refreshed every second by the GPRS task,
+        // so this never fired and a ghost key wake kept the unit awake to the 5:15 cap)
+        bool idle_cap_reached = (millis() - last_key_time > 180000);
 
         // v6.56 M-1: the hung-mutex restart moved to the top of loop() (it could
         // not be reached here: this gate needs both mutexes free).

@@ -229,7 +229,7 @@ void resync_time() {
   debugln();
   portENTER_CRITICAL(&syncMux);
   health_in_progress = true; // [H-01] Guard and Mark busy inside same critical section
-  sync_mode = eHttpTrigger;
+  if (sync_mode != eHttpBegin) sync_mode = eHttpTrigger;   // v7.07: never over a slot send asked for meanwhile
   signal_strength = 0;       // v5.85.1: Zeroed inside syncMux to prevent Core 0/1 race
   signal_lvl = 0;
   portEXIT_CRITICAL(&syncMux);

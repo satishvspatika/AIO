@@ -455,7 +455,14 @@ bool copyFilesFromSPIFFSToSD(const char *dirname) {
     debugln("[SD] [ERR] Heap allocation failed for snapshot. Aborting.");
     return false;
   }
+  // v7.07: in batches of maxFiles: only the first 128 files (the oldest days) were copied, and it said done
+  int successCount = 0;
+  int failCount = 0;
+  int skip = 0;
+  bool more = false;
+  do {
   int fileCount = 0;
+  int seen = 0;
 
   debugln("[SD] Scanning SPIFFS for snapshot...");
   if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(10000)) == pdTRUE) {
@@ -464,7 +471,7 @@ bool copyFilesFromSPIFFSToSD(const char *dirname) {
       File f = root.openNextFile();
       while (f && fileCount < maxFiles) {
         String n = f.name();
-        if (n.endsWith(".txt")) {
+        if (n.endsWith(".txt") && seen++ >= skip) {
           // v5.89: Enforce leading slash for absolute path identification
           if (!n.startsWith("/")) n = "/" + n;
           fileList[fileCount++] = n;
@@ -484,8 +491,6 @@ bool copyFilesFromSPIFFSToSD(const char *dirname) {
 
   // Phase 2: Serialized Copy
   // We copy each file one-by-one, releasing the mutex between files to let the system breathe.
-  int successCount = 0;
-  int failCount = 0;
 
   for (int i = 0; i < fileCount; i++) {
     esp_task_wdt_reset();
@@ -552,6 +557,10 @@ bool copyFilesFromSPIFFSToSD(const char *dirname) {
       failCount++;
     }
   }
+
+  more = (fileCount == maxFiles);
+  skip += fileCount;
+  } while (more);
 
   debugf("[SD] Bulk Copy Finished. Success: %d, Fail: %d\n", successCount, failCount);
   
@@ -1166,9 +1175,11 @@ void reset_all_diagnostics() {
   strcpy(diag_reg_fail_type, "NONE");
 
   // Pulse / Accuracy counters (v5.49)
+  portENTER_CRITICAL(&windMux);   // v7.07: the wind task adds to these under this lock
   total_wind_pulses_32 = 0;
   last_sched_wind_pulses_32 = 0;
   last_raw_wind_count = wind_count.val; // v6.56: anchor to hardware (counter is not zeroed)
+  portEXIT_CRITICAL(&windMux);
   total_rf_pulses_32 = 0;
   last_sched_rf_pulses_32 = 0;
   last_raw_rf_count = rf_count.val;     // v6.56 H-1: anchor to hardware (counter is not zeroed)
