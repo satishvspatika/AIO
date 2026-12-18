@@ -323,6 +323,22 @@ void gprs(void *pvParameters) {
       vTaskDelay(100 / portTICK_PERIOD_MS);
       if (gprs_started == false) {
         // v5.85: B-3 - Survival Mode Modem Bypass
+        // v7.07: not registered for 3 hours (no coverage, SIM barred): the modem only in one slot of 4 for the
+        // slot's own send. Records are stored as always; keypad and SMS requests still start the modem.
+        // The scheduler decides it (no_network_rest), as for Survival Mode, so the record is queued.
+        bool asked_by_hand;   // a key or SMS request (SEND STATUS, GPS) still starts the modem
+        portENTER_CRITICAL(&syncMux);
+        asked_by_hand = (sync_mode == eSMSStart || sync_mode == eGPSStart);
+        portEXIT_CRITICAL(&syncMux);
+        if (no_network_rest && !asked_by_hand) {
+            debugf("[GPRS] No network for %d slots: modem only once an hour (stored, not sent).\n", reg_fail_slots);
+            portENTER_CRITICAL(&syncMux);
+            sync_mode = eHttpStop;
+            gprs_started = false;
+            portEXIT_CRITICAL(&syncMux);
+            vTaskDelay(100 / portTICK_PERIOD_MS);
+            continue;
+        }
         if (low_bat_mode_active && low_bat_skip_count > 0) {
             debugln("[PWR] Survival Mode: Skipping modem power-on this slot.");
             portENTER_CRITICAL(&syncMux);
@@ -393,8 +409,12 @@ void gprs(void *pvParameters) {
           // v6.56: ESP32 OTA check/download, after the slot's record and backlog
           // (v6.57: the day check also carries the daily health report, health_day.ino)
           // v7.06: first the office page's commands (one of them asks for the check now)
-          office_cmd_step(sampleNo);
-          ota_slot_step(sampleNo);
+          if (modem_reset_this_slot) {   // v7.07: the modem was just power-cycled: not on the network yet
+            debugln("[GPRS] Modem reset in this slot: office and update steps next slot.");
+          } else {
+            office_cmd_step(sampleNo);
+            ota_slot_step(sampleNo);
+          }
         } else if (gprs_mode == eGprsSignalForStoringOnly) {
           if (skip_primary_http) {
             debugln("[GPRS] Signal too weak, but data already queued cleanly by scheduler skip.");

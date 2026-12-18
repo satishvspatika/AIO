@@ -758,6 +758,13 @@ static void sms_drain_list() {
 // ---------------------------------------------------------------- each slot
 // Reads the SIM once and runs the commands found. Called by the GPRS task after the slot's send.
 void send_sms() {
+  if (modem_reset_this_slot) {   // v7.07: the modem was just power-cycled and is not on the network yet
+    debugln("[SMS] Modem reset in this slot: SIM read next slot.");
+    portENTER_CRITICAL(&syncMux);
+    if (sync_mode == eSMSStart) sync_mode = eSMSStop;
+    portEXIT_CRITICAL(&syncMux);
+    return;
+  }
   set_sys_status("CHECKING SMS");
   if (xSemaphoreTake(modemMutex, pdMS_TO_TICKS(10000)) != pdTRUE) {
     debugln("[SMS] Modem busy: SIM not read this slot.");

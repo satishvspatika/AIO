@@ -582,7 +582,13 @@ void prepare_data_and_send() {
   success_count = 0;
   if (srv1_trial_slot && data_mode == eCurrentData && !secondary_send_active) server1_first_try(); // v7.06
   if (success_count == 0) success_count = send_at_cmd_data(http_data, false);
-  if (success_count == 0) {
+  // v7.07: nothing delivered for an hour: one quick try a slot, the full effort once an hour (the slot
+  // after the hourly modem reset). The record is queued either way and goes out with the backlog.
+  const bool outage_light = success_count == 0 && data_mode == eCurrentData &&   // 0: no answer (3/4 = answered)
+                            !OUTAGE_FULL_EFFORT(diag_consecutive_http_fails);
+  if (outage_light) debugf("[HTTP] %d slots without delivery: one try this slot, the full effort hourly.\n",
+                           diag_consecutive_http_fails);
+  if (success_count == 0 && !outage_light) {
     debugln("[HTTP] 1st Attempt (Fast) failed. Retrying in 2s (Fast Attempt 2)...");
     vTaskDelay(2000 / portTICK_PERIOD_MS);
     success_count = send_at_cmd_data(http_data, false);
@@ -690,7 +696,7 @@ void prepare_data_and_send() {
   //       }
 
   if (success_count == 0) { // First attempt failed
-   if (!server_rejected) { // v6.56 H-2: no radio-reset retry for a server rejection
+   if (!server_rejected && !outage_light) { // v6.56 H-2: no radio-reset retry for a server rejection
     // v5.54: SIMPLIFIED RETRY STRATEGY
     // ─────────────────────────────────────────────────────────────────────
     // Errors 706/713/714 are TCP/server-path failures, NOT bearer failures.
@@ -980,6 +986,7 @@ void prepare_data_and_send() {
           digitalWrite(26, HIGH);                // Pull GPRS Power HIGH
           vTaskDelay(8000 / portTICK_PERIOD_MS); // allow boot + SIM init
           recoverI2CBus(); // v5.82 Platinum: Mitigate spike on HTTP recovery
+          modem_reset_this_slot = true;   // v7.07: SMS, office and update steps wait for the next slot
         }
 
         // v6.31 Fix: Dynamic buffer sizing tied to record_length + 32 padding
@@ -1097,6 +1104,8 @@ static void migrate_ftp_backlog_locked() {
 }
 
 void send_http_data() {
+  modem_reset_this_slot = false;   // v7.07
+  data_mode = eCurrentData;   // v7.07: the Spatika hold below read the backlog's mode left from the slot before
   if (live_post_muted) {
     // VARSHA STOP: nothing sent or queued; the SIM is still read so VARSHA RESUME can come
     debugln("[GPRS] Sending stopped by SMS (VARSHA STOP): nothing sent. Reading SMS only.");
@@ -2219,8 +2228,8 @@ int send_at_cmd_data(char *payload, bool robust) {
       }
     }
 
-    if (strstr(response, "706") != NULL || strstr(response, "713") != NULL ||
-        strstr(response, "714") != NULL || strstr(response, "601") != NULL) {
+    // v7.07: the status field only (a 1706-byte error page matched "706" in the length field)
+    if (action_status == 706 || action_status == 713 || action_status == 714 || action_status == 601) {
 
       int current_zombies =
           __atomic_add_fetch(&diag_http_zombie_count, 1, __ATOMIC_SEQ_CST);
@@ -2304,7 +2313,8 @@ int send_at_cmd_data(char *payload, bool robust) {
   }
 
   bool is_rejected = (strstr(payload_ptr, "Rejected") != NULL ||
-                      strstr(payload_ptr, "rejected") != NULL);
+                      strstr(payload_ptr, "rejected") != NULL ||
+                      strstr(payload_ptr, "REJECTED") != NULL);   // v7.07: as Method 1
   bool is_invalid = (strstr(payload_ptr, "Invalid") != NULL ||
                      strstr(payload_ptr, "invalid") != NULL);
   bool is_success = (strstr(payload_ptr, "Success") != NULL ||

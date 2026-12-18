@@ -279,6 +279,9 @@ RTC_DATA_ATTR int diag_modem_mutex_fails = 0;
 RTC_DATA_ATTR int diag_last_reset_reason = 0;
 RTC_DATA_ATTR bool diag_rtc_battery_ok = true;
 RTC_DATA_ATTR int diag_consecutive_reg_fails = 0;
+RTC_DATA_ATTR int reg_fail_slots = 0;   // v7.07: slots in a row without registration (does not reset itself at 10)
+volatile bool modem_reset_this_slot = false;
+volatile bool no_network_rest = false;   // v7.07: this slot: no network for 3 hours, modem not started   // v7.07: the modem was power-cycled in this slot's send
 RTC_DATA_ATTR int diag_stored_apn_fails = 0;
 RTC_DATA_ATTR int diag_consecutive_sim_fails = 0;
 

@@ -445,6 +445,24 @@ void scheduler(void *pvParameters) {
           survival_slot = false;
         }
       }
+      // v7.07: no registration for 3 hours (REG_FAIL_HOURLY slots): the modem only once an hour; the other
+      // slots are stored and queued as in Survival Mode. Not a slot the OTA needs.
+      no_network_rest = false;
+      if (!survival_slot && reg_fail_slots >= REG_FAIL_HOURLY) {
+        int nr_h, nr_m;
+        portENTER_CRITICAL(&rtcTimeMux);
+        nr_h = current_hour;
+        nr_m = current_min;
+        portEXIT_CRITICAL(&rtcTimeMux);
+        const int nr_slot = (nr_h * SAMPLES_PER_HOUR + ((nr_m / 15) * 15) / MINUTES_PER_SAMPLE +
+                             (MIDNIGHT_SAMPLE_NO + 1)) % (MAX_SAMPLE_NO + 1);
+        if (nr_m / 15 != 0 && !ota_wants_slot(nr_slot)) {
+          no_network_rest = true;
+          skip_primary_http = true;
+          signal_lvl = SIGNAL_STRENGTH_MISSING_DATA;
+          debugf("[GPRS] No network for %d slots: modem once an hour, this slot stored only.\n", reg_fail_slots);
+        }
+      }
       if (survival_slot) {
         __atomic_store_n(&low_bat_mode_active, true, __ATOMIC_RELEASE);
         if (low_bat_skip_count < 9999) low_bat_skip_count++;

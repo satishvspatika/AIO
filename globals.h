@@ -509,6 +509,15 @@ extern RTC_DATA_ATTR int diag_modem_mutex_fails;
 extern RTC_DATA_ATTR int diag_last_reset_reason;
 extern RTC_DATA_ATTR bool diag_rtc_battery_ok;
 extern RTC_DATA_ATTR int diag_consecutive_reg_fails;
+extern RTC_DATA_ATTR int reg_fail_slots;
+extern volatile bool modem_reset_this_slot;
+extern volatile bool no_network_rest;
+// v7.07: long outages. Registered but nothing delivered for an hour: one quick try a slot, the full effort
+// (3 sends, radio refresh, bearer recovery) once an hour. Not registered for 3 hours: the modem is switched
+// on once an hour only. Records are stored every slot and go out (backlog) when the network is back.
+#define OUTAGE_FULL_EFFORT(fails) ((fails) < 4 || (fails) % 4 == 0)
+#define REG_FAIL_SHORT_SEARCH 4     // after this many slots without registration: 6 tries, not 24
+#define REG_FAIL_HOURLY 12          // after this many: the modem only in one slot of 4
 extern RTC_DATA_ATTR int diag_stored_apn_fails;
 extern RTC_DATA_ATTR int diag_consecutive_sim_fails;
 extern RTC_DATA_ATTR int last_successful_cnmp;

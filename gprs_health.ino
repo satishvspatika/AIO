@@ -311,8 +311,8 @@ void get_registration() {
   // - BSNL: 2G/3G only. Uses CREG + CGREG (no LTE). 24 retries max.
   // - Hard cap: 24 retries total (~2.5 min max). No more 50-cycle waste.
   bool isBSNL = (strstr(carrier, "BSNL") != nullptr);
-  int no_of_retries = 24; // v5.75: BSNL-Hardened cap (C-01 adjusted to 24) to
-                          // prioritize data success
+  // v5.75: BSNL-hardened cap of 24 tries; v7.07: 6 in a long outage (REG_FAIL_SHORT_SEARCH slots without registration)
+  int no_of_retries = reg_fail_slots >= REG_FAIL_SHORT_SEARCH ? 6 : 24;
   int initial_cnmp = last_successful_cnmp; // v5.85: Elevated to function scope
   registration = 0;
   retries = 0;
@@ -692,6 +692,7 @@ void get_registration() {
     diag_reg_time_total += time_taken;
     diag_reg_count++;
     diag_consecutive_reg_fails = 0;
+    reg_fail_slots = 0;   // v7.07
     strcpy(diag_reg_fail_type, "NONE");
     if (time_taken > diag_reg_worst)
       diag_reg_worst = time_taken;
@@ -719,6 +720,7 @@ void get_registration() {
     set_sys_status("GPRS REG FAIL");
     diag_gprs_fails++;
     diag_consecutive_reg_fails++;
+    if (reg_fail_slots < 1000) reg_fail_slots++;   // v7.07
     gprs_mode = eGprsSignalForStoringOnly;
     debugf1("Registration failed. Consecutive fails: %d/10\n",
             diag_consecutive_reg_fails);
