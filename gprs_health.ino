@@ -973,7 +973,7 @@ void prepare_and_send_status(char *gsm_no, bool alreadyLocked) {
 #if USE_NUVOTON_UI == 1
   read_and_calibrate_voltages();
 #endif
-  solar_val = (solar / (float)WIND_DIR_ADC_MAX) * 3.3 * 6.119;  // R_top=620K R_bot=100K → 720/100, adj for ADC_MAX=3480
+  // v7.07: solar_val is always the value of the last reading (it was worked out again here, 15 % low)
 
   if (solar_val > 4)
     solar_conn = 1;

@@ -1279,6 +1279,20 @@ int get_total_backlogs(bool force) {
   return total;
 }
 
+// v7.07: the panel voltage, the only place it is worked out. Divider 620K/100K = 7.20, with the chip's
+// own ADC calibration. Matrix units used 7.80 at the start and 6.119 in the slot (7.20 for a full scale
+// of 3480, left when that became 4095): 15 % low, "SOLAR LOW" at a real 11 to 13 V.
+float solar_volts(float raw) {
+  static esp_adc_cal_characteristics_t chars;
+  static bool initialized = false;
+  if (!initialized) {
+    esp_adc_cal_characterize(ADC_UNIT_2, ADC_ATTEN_DB_11, ADC_WIDTH_BIT_12, 1100, &chars);
+    initialized = true;
+  }
+  if (raw < 1.0f) return 0.0f;   // nothing on the pin: the calibration's offset would show as about 1 V
+  return (float)esp_adc_cal_raw_to_voltage((uint32_t)(raw + 0.5f), &chars) / 1000.0f * (720.0f / 100.0f);
+}
+
 #if USE_NUVOTON_UI == 1
 void read_and_calibrate_voltages() {
   static esp_adc_cal_characteristics_t adc_chars_unit1;
@@ -1363,9 +1377,8 @@ void read_and_calibrate_voltages() {
       vTaskDelay(2 / portTICK_PERIOD_MS);
     }
     if (solar_samples > 0) {
-      float solar_pin_volt = (float)esp_adc_cal_raw_to_voltage(solar_sum / solar_samples, &adc_chars_unit2) / 1000.0;
-      solar_val = solar_pin_volt * (720.0 / 100.0) * last_cal_factor;  // Hardware resistor divider: R1=620k, R2=100k (720/100 = 7.20)
-      solar = solar_sum / solar_samples;
+      solar = (float)solar_sum / solar_samples;
+      solar_val = solar_volts(solar) * last_cal_factor;
     }
   }
 }

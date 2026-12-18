@@ -74,6 +74,7 @@
 #include "esp_adc_cal.h"
 
 float get_calibrated_battery_voltage();
+float solar_volts(float raw);   // v7.07: panel voltage from the average ADC2 reading (global_functions.ino)
 #include <vector>
 #else
 // Linter fallback for non-Arduino environment (e.g. host-side analysis)

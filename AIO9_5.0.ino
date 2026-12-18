@@ -1576,7 +1576,7 @@ void initialize_hw() {
   }
   if (solar_samples_init > 0) {
     solar = (float)solar_sum_init / solar_samples_init;
-    solar_val = (solar / 4095.0) * 3.3 * 7.80;  // Calibrated solar panel multiplier
+    solar_val = solar_volts(solar);
   }
 #endif
 

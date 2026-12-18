@@ -29,8 +29,8 @@ void scheduler(void *pvParameters) {
         vTaskDelay(5 / portTICK_PERIOD_MS);
     }
     if (solar_samples > 0) {
-      solar = solar_sum / solar_samples;
-      solar_val = (solar / 4095.0) * 3.3 * 7.80;  // Calibrated solar panel multiplier
+      solar = (float)solar_sum / solar_samples;
+      solar_val = solar_volts(solar);
     }
   }
   bat_val = li_bat_val;
@@ -295,7 +295,7 @@ void scheduler(void *pvParameters) {
         }
         if (solar_samples_slot > 0) {
           solar = (float)solar_sum_slot / solar_samples_slot;
-          solar_val = (solar / (float)WIND_DIR_ADC_MAX) * 3.3 * 6.119;  // R_top=620K R_bot=100K → 720/100, adj for ADC_MAX=3480
+          solar_val = solar_volts(solar);
           snprintf(solar_sense, sizeof(solar_sense), "%04.1f", solar_val);
         }
       }
