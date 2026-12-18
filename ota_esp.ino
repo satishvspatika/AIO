@@ -912,8 +912,13 @@ static void office_cmd_question(char *out, size_t n, const char *stn, char z[17]
   snprintf(z, 17, "%08lx%08lx", (unsigned long)esp_random(), (unsigned long)esp_random());
   snprintf(out, n, "/lpc/cmd?id=%s&p=%d&v=%s", stn, ota_type(), FIRMWARE_VERSION);
   if (office_can_sign()) {
+    // v7.07: h = the question signed ("AIO9Q1|<id>|<z>"): the office hands a signed command (and counts the
+    // offer) only to the unit itself; anyone could ask before, read the text and use up its 8 offers
+    char said[48], sig[65];
+    snprintf(said, sizeof(said), "AIO9Q1|%s|%s", stn, z);
+    office_hmac(said, sig);
     const size_t l = strlen(out);
-    snprintf(out + l, n - l, "&z=%s", z);
+    snprintf(out + l, n - l, "&z=%s&h=%.16s", z, sig);
   }
 }
 
@@ -1002,7 +1007,11 @@ void office_cmd_step(int slot) {
       } else {
         debugln("[CMD] Signature wrong: command refused.");
         const size_t l = strlen(path);
-        snprintf(path + l, sizeof(path) - l, "&a=%lu&r=BADSIG", id);
+        // v7.07: gb = this answer signed ("AIO9BAD1|<id>"): a BADSIG without it cancelled any command
+        char said[32], sig[65];
+        snprintf(said, sizeof(said), "AIO9BAD1|%lu", id);
+        office_hmac(said, sig);
+        snprintf(path + l, sizeof(path) - l, "&a=%lu&r=BADSIG&gb=%.32s", id, sig);
       }
       continue;
     }

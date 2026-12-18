@@ -24,6 +24,13 @@ out=$("$T/oc" $P 20 21 22 19 23); want "once an hour: slots 19 and 23 only" 'SLO
 asks() { grep -oE 'requests=[1-9]' <<< "$1" | wc -l | tr -d ' '; }
 want "24 times a day" '^24$' "$(asks "$("$T/oc" $P $(seq 0 95))")"; want "low battery: 6 times a day, not never" '^6$' "$(asks "$("$T/oc" $P lowbat $(seq 0 95))")"
 want "stop queued" 'Stop sending: waiting' "$(ch STOP -d sure=1)"
+# v7.07: the unit signed its questions above: a question without its signature gets no signed command and uses up no offer
+n0=$(db "select sends from commands where state='wait'")
+not "unsigned question: no signed command" ' SET ' "$(curl -s "$U/lpc/cmd?id=E001982&p=11&v=7.07&z=0123456789abcdef")"
+not "wrong signature: no signed command" ' SET ' "$(curl -s "$U/lpc/cmd?id=E001982&p=11&v=7.07&z=0123456789abcdef&h=0000000000000000")"
+want "no offer used up" "^$n0\$" "$(db "select sends from commands where state='wait'")"
+ci=$(db "select id from commands where state='wait'"); curl -s "$U/lpc/cmd?id=E001982&p=11&v=7.07&a=$ci&r=BADSIG" > /dev/null
+want "unsigned BADSIG cancels nothing" '^wait$' "$(db "select state from commands where id=$ci")"
 want "stop twice" 'already waiting' "$(ch STOP -d sure=1)"
 want "bad mode" 'Choose which' "$(ch SET_SERVER_MODE -d mode=7)"
 want "bad path" 'path starts' "$(ch SET_SERVER_2 -d host=a.b.in -d path=x)"
