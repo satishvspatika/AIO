@@ -47,4 +47,11 @@ struct v657_rtc_t {
   uint16_t pon;            // v6.61: power-ons (battery changed or ran flat, power cut) since the last report
 };
 
+// v7.07: slots delivered, per day (health_day.ino)
+struct hd_seen_t {
+  uint32_t magic;
+  uint32_t day[2];       // MET days YYYYMMDD
+  uint32_t mask[2][3];   // one bit a slot, 0 = 08:45
+};
+
 #endif

@@ -16,6 +16,8 @@ cut_ '/^static int resend_range/,/^}/p' sms_remote.ino resend.inc
 cut_ '/^static void unit_doc_name/,/^}/p;/^static bool changed_to_bihar/,/^}/p;/^static const char .unit_network/,/^}/p;/^static bool changed_network/,/^}/p' AIO9_5.0.ino bih.inc
 cut_ '/---- v7.04 backlog answer handling/,/---- end of v7.04 backlog answer handling/p' gprs_http.ino bk.inc
 grep -E '^#define BACKLOG_(STRIKES|NOANSWER)_MAX' $R/globals.h > "$T/bk_def.inc"
+cut_ '/---- v7.07 slots delivered/,/---- end of v7.07 slots delivered/p' health_day.ino seen.inc
+cut_ '/^struct hd_seen_t/,/^};/p' remote_health_types.h seen_t.inc
 cut_ '/^static void sms_header_fields/,/^}/p;/^static int sms_split_inbox/,/^}/p;/^static bool sms_parse_cmgr/,/^}/p' sms_remote.ino sms.inc
 cc -c -I$R $R/sms_cmd.c -o "$T/sms_cmd.o" || bad=$((bad+1))
 run sim_rain      "$CC -O2 -DSYSTEM=0 sim_rain.c -o $T/a && $T/a"
@@ -35,6 +37,7 @@ run to_bihar      "$CX test_to_bihar.cpp -o $T/m && $T/m"
 run office_srv    "$CX test_office_srv.cpp -o $T/o && $T/o"
 run v704          "$CX test_v704.cpp $T/sms_cmd.o -o $T/n && $T/n"
 run office_cmd    "bash test_office_cmd.sh"
+run slots_once    "$CX test_slots_once.cpp -o $T/q && $T/q"
 run server1       "bash test_server1.sh"
 run bad_line      "bash test_bad_line.sh"
 run rf_res        "bash test_rf_res.sh"

@@ -63,6 +63,30 @@ static hd_day_t *hd_for(uint32_t day) {
   return NULL;
 }
 
+// ---- v7.07 slots delivered
+// Each slot of a day counts once. A record sent again (its answer lost, or the unit restarted during
+// the send) counted twice: 001981 reported 98 of 96 on 18 Dec 2026, and a repeat could hide a slot
+// that never went. Kept apart from v657_rtc, so that an update does not start the day's figures again.
+#define HD_SEEN_MAGIC 0x48445331UL
+
+// True the first time this slot of this day is delivered. fresh: the day's count stands at 0
+static bool hd_first_delivery(hd_seen_t *s, uint32_t day, int hh, int mi, bool fresh) {
+  if (!day || hh < 0 || hh > 23 || mi < 0 || mi > 59) return true;
+  int i = (s->day[0] == day) ? 0 : (s->day[1] == day) ? 1 : -1;
+  if (i < 0 || fresh) {
+    if (i < 0) i = (s->day[0] <= s->day[1]) ? 0 : 1;   // the older of the two goes
+    s->day[i] = day;
+    memset(s->mask[i], 0, sizeof(s->mask[i]));
+  }
+  const int slot = (hh * 4 + mi / 15 + 61) % 96;
+  const uint32_t bit = 1UL << (slot % 32);
+  if (s->mask[i][slot / 32] & bit) return false;
+  s->mask[i][slot / 32] |= bit;
+  return true;
+}
+// ---- end of v7.07 slots delivered
+RTC_NOINIT_ATTR static hd_seen_t hd_seen;
+
 static uint32_t hd_now_day() {
   int y, mo, d, h, mi;
   portENTER_CRITICAL(&rtcTimeMux);
@@ -78,6 +102,7 @@ static void health_save() {
   Preferences p;
   if (p.begin("health", false)) {
     p.putBytes("rtc", &v657_rtc, sizeof(v657_rtc));
+    p.putBytes("seen", &hd_seen, sizeof(hd_seen));
     p.end();
   }
 }
@@ -94,11 +119,23 @@ static bool health_load() {
   return ok;
 }
 
+static void health_seen_load() {
+  Preferences p;
+  memset(&hd_seen, 0, sizeof(hd_seen));
+  if (p.begin("health", true)) {
+    if (p.getBytes("seen", &hd_seen, sizeof(hd_seen)) != sizeof(hd_seen) || hd_seen.magic != HD_SEEN_MAGIC)
+      memset(&hd_seen, 0, sizeof(hd_seen));
+    p.end();
+  }
+  hd_seen.magic = HD_SEEN_MAGIC;
+}
+
 // Once per start: restarts that were faults (RTC memory survives them)
 void health_note_boot() {
   const esp_reset_reason_t r = esp_reset_reason();
   // RTC copy usable unless power-on (RTC_NOINIT memory holds anything) or other firmware left it
   const bool rtc_ok = (r != ESP_RST_POWERON && v657_rtc.magic == V657_RTC_MAGIC);
+  if (!rtc_ok || hd_seen.magic != HD_SEEN_MAGIC) health_seen_load();
   if (!rtc_ok && health_load()) {
     debugln("[Health] Daily figures restored from flash (RTC memory was lost).");
     if (r == ESP_RST_POWERON) v657_rtc.pon++;
@@ -139,8 +176,10 @@ void health_note_slot(const char *record, float bat) {
 
 // A record reached the data server (its own time), live or from the backlog
 void health_note_delivered(int y, int mo, int d, int hh, int mi, bool backlog) {
-  hd_day_t *t = hd_for(hd_met_day(y, mo, d, hh, mi));
+  const uint32_t day = hd_met_day(y, mo, d, hh, mi);
+  hd_day_t *t = hd_for(day);
   if (!t) return;
+  if (!hd_first_delivery(&hd_seen, day, hh, mi, t->sent == 0)) return;   // sent before: counted already
   t->sent++;
   if (backlog) t->bk++;
 }
