@@ -741,8 +741,48 @@ static void ota_install(const esp_partition_t *part) {
   }
   digitalWrite(26, LOW);   // modem off
   vTaskDelay(1500 / portTICK_PERIOD_MS);
+  keep_tips_handover(st.image_id);   // v7.07
   keep_state_invalidate();   // v7.02: the new image re-anchors (an older one would not keep the words)
   ESP.restart();
+}
+
+// v7.07: the rain tips counted since the last slot are handed to the image being installed (NVS "keep-tip"):
+// the install restart re-anchors, which lost up to 15 min of rain at every update. Only the image with that
+// ID takes them; any image of 7.07 or later that finds them clears them, so they are never added twice or
+// by another image (an older image never reads them).
+void keep_tips_handover(uint32_t to_image) {
+#if (SYSTEM == 0) || (SYSTEM == 2) || (SYSTEM == 3)
+  const uint32_t pending = keep_rf_pending(rf_count.val);
+  Preferences p;
+  if (!p.begin("keep-tip", false)) return;
+  if (pending > 0 && pending <= 5000) {
+    p.putUInt("img", to_image);
+    p.putUInt("rf", pending);
+    debugf("[OTA] %lu rain tips since the last slot handed to the new image.\n", (unsigned long)pending);
+  } else {
+    p.clear();
+  }
+  p.end();
+#endif
+}
+
+// At boot, when the kept anchors are not valid: tips handed over by the image that installed this one.
+uint32_t keep_tips_take() {
+  uint32_t rf = 0;
+  Preferences p;
+  if (p.begin("keep-tip", true)) {
+    const bool there = p.isKey("img");
+    const uint32_t img = p.getUInt("img", 0);
+    rf = p.getUInt("rf", 0);
+    p.end();
+    if (!there) return 0;
+    if (img != running_image_id() || rf > 5000) rf = 0;
+    if (p.begin("keep-tip", false)) {
+      p.clear();
+      p.end();
+    }
+  }
+  return rf;
 }
 
 // v6.64 (23 Nov 2026): SEND STATUS on the keypad also reaches the office page: the unit's check marked

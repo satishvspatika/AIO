@@ -645,6 +645,8 @@ void lcdkeypad(void *pvParameters) {
 
   // Load Calibration string for UI display
 #if (SYSTEM == 0) || (SYSTEM == 2) || (SYSTEM == 3)
+  // v7.07: after the flash is mounted (on a power-on this task can start first; it read during a format)
+  for (int w = 0; w < 600 && !spiffs_ready; w++) vTaskDelay(100 / portTICK_PERIOD_MS);
   // v5.70: Protect calibration load with fsMutex
   if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(5000)) == pdTRUE) {
     if (SPIFFS.exists("/calib.txt")) {

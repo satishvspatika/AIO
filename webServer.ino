@@ -54,6 +54,12 @@ void webServer(void *pvParameters) {
         pf.close();
         debugf1("[WiFi] Custom AP pass loaded from SPIFFS: %s\n", ap_pass_buf);
       }
+      // v7.07: WPA2 needs 8 to 63 characters; an empty or short file gave an open network or no network
+      if (strlen(ap_pass_buf) < 8) {
+        debugln("[WiFi] wifi_pass.txt under 8 characters: the built-in password is used.");
+        strncpy(ap_pass_buf, AP_PASS, sizeof(ap_pass_buf) - 1);
+        ap_pass_buf[sizeof(ap_pass_buf) - 1] = '\0';
+      }
       xSemaphoreGive(fsMutex);
     }
   }
@@ -72,6 +78,10 @@ void webServer(void *pvParameters) {
     debugln("MDNS responder started");
   }
 
+  // v7.07: the routes once (this task is made again at each WiFi start: they were added again each time)
+  static bool routes_added = false;
+  if (!routes_added) {
+  routes_added = true;
   // Set up the web server routes
   server.on("/", []() {
     updateActivity();
@@ -118,6 +128,8 @@ void webServer(void *pvParameters) {
     handleDisconnect();
   });
 
+  }
+
   // Start the server
   server.begin();
   debugln("************** WEB SERVER STARTED **************");
@@ -134,6 +146,8 @@ void webServer(void *pvParameters) {
       } else {
         debugln("WiFi Disabled externally. Stopping WebServer task...");
       }
+      server.stop();   // v7.07: closed before the next WiFi start opens it again
+      MDNS.end();
       WiFi.softAPdisconnect(true);
       WiFi.mode(WIFI_OFF); // Completely power OFF Wi-Fi RF radio stack
       setCpuFrequencyMhz(80); // Back to power-save mode
@@ -590,9 +604,18 @@ void handleRoot() { // v5.70 STREAMING
 
 // --- Handle File List (/files) ---
 void handleFileList() {
-  String year = server.arg("year");
-  String month = server.arg("month");
-  String query = server.arg("search");
+  // v7.07: only the characters a year, month or file name can hold (the values went into the page as typed)
+  auto keep_only = [](const String &in, const char *ok, unsigned max) {
+    String out;
+    for (unsigned i = 0; i < in.length() && out.length() < max; i++) {
+      const char c = in.charAt(i);
+      if (isalnum((unsigned char)c) || (ok && strchr(ok, c))) out += c;
+    }
+    return out;
+  };
+  String year = keep_only(server.arg("year"), NULL, 4);
+  String month = keep_only(server.arg("month"), NULL, 2);
+  String query = keep_only(server.arg("search"), "_-.", 32);
 
   String html = "<!DOCTYPE html><html><head><meta charset='UTF-8'><meta "
 

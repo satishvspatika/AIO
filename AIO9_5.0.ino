@@ -343,7 +343,8 @@ RTC_DATA_ATTR int preferred_ftp_mode = -1;
 // v6.56 M-1: slots in a row in which nothing reached the server, for any reason (no
 // registration, no bearer, HTTP failures). 96 (24 h) forces one recovery restart.
 RTC_DATA_ATTR int heal_undelivered_slots = 0;
-RTC_DATA_ATTR int trial_missed_slots = 0;     // v7.07: slots on the network that delivered nothing (OTA trial)
+RTC_DATA_ATTR int trial_missed_slots = 0;
+volatile bool spiffs_ready = false;           // v7.07: flash mounted (the keypad task may start before)     // v7.07: slots on the network that delivered nothing (OTA trial)
 volatile bool slot_reached_network = false;   // v7.07: this slot's modem registered
 RTC_DATA_ATTR bool heal_slot_delivered = false;
 // diag_crash_task_rtc / diag_crash_count (v5.74): v7.02, ULP word area (globals.h)
@@ -1431,6 +1432,11 @@ void setup() {
     last_sched_rf_pulses_32 = 0;
     last_raw_wind_count = wind_count.val;
     last_raw_rf_count = rf_count.val;
+#if (SYSTEM == 0) || (SYSTEM == 2) || (SYSTEM == 3)
+    total_rf_pulses_32 = keep_tips_take();   // v7.07: tips handed over by the update that installed this image
+    if (total_rf_pulses_32) debugf("[BOOT] %lu rain tips handed over by the update: in the next slot.\n",
+                                   (unsigned long)total_rf_pulses_32);
+#endif
     debugf2("[BOOT] ULP Anchors Synced: Wind=%u, Rain=%u\n", last_raw_wind_count, last_raw_rf_count);
   } else {
     debugf2("[BOOT] Kept ULP Anchors (reason %d). Wind=%u, Rain=%u, tips since last slot=%u\n", (int)rr,
@@ -1680,6 +1686,7 @@ void initialize_hw() {
     }
   }
 
+  spiffs_ready = true;   // v7.07: mounted, or given up (the keypad's calib read waits for this)
   if (!spiffs_mounted) {
     debugln("[BOOT] CRITICAL: SPIFFS failed to format/mount. Safe-mode enabled.");
     hw_tag = '!';
