@@ -136,10 +136,9 @@ def update_config(system, unit, disable_webserver=False, use_nuvoton_ui=1):
     # RF Resolution & Anemometer Teeth per System hardware variant:
     # All configurations use 0.50mm rain resolution default
     content = re.sub(r'#define DEFAULT_RF_RESOLUTION\s+[0-9.]+', '#define DEFAULT_RF_RESOLUTION 0.5', content)
-    if system in (1, 2, 3):
-        content = re.sub(r'#define WIND_TEETH_COUNT\s+[0-9.]+', '#define WIND_TEETH_COUNT 4.0', content)
-    else:
-        content = re.sub(r'#define WIND_TEETH_COUNT\s+[0-9.]+', '#define WIND_TEETH_COUNT 2.0', content)
+    # Wind: 2 pulses a turn on every type (user, 18 Dec 2026), as user_config.h and the LPC units. It was 4 here for
+    # TWS from v6.49, so the same source gave half the wind when built by this script.
+    content = re.sub(r'#define WIND_TEETH_COUNT\s+[0-9.]+', '#define WIND_TEETH_COUNT 2.0', content)
 
     # 4MB builds: disable WebServer
     if disable_webserver:
