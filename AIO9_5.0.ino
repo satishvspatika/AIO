@@ -343,6 +343,8 @@ RTC_DATA_ATTR int preferred_ftp_mode = -1;
 // v6.56 M-1: slots in a row in which nothing reached the server, for any reason (no
 // registration, no bearer, HTTP failures). 96 (24 h) forces one recovery restart.
 RTC_DATA_ATTR int heal_undelivered_slots = 0;
+RTC_DATA_ATTR int trial_missed_slots = 0;     // v7.07: slots on the network that delivered nothing (OTA trial)
+volatile bool slot_reached_network = false;   // v7.07: this slot's modem registered
 RTC_DATA_ATTR bool heal_slot_delivered = false;
 // diag_crash_task_rtc / diag_crash_count (v5.74): v7.02, ULP word area (globals.h)
 RTC_DATA_ATTR bool diag_fw_just_updated = false;
@@ -1283,21 +1285,14 @@ void setup() {
       debugf("[BOOT] Current binary: %s\n", UNIT_VER);
       debugln("Updating firmware.doc to current version ...");
       debugln();
-      File verTemp1 = SPIFFS.open("/firmware.doc", FILE_WRITE);
-      if (!verTemp1) {
-        debugln("Failed to open firmware.doc for writing");
-      } else { // v7.67: Guard null deref
-        verTemp1.print(unit_doc);   // v7.01: in the form 6.64 and older read (unit_doc_name)
-        verTemp1.close();
-      }
-      debug("Firmware ver stored in SPIFFS is ");
-      debugln(unit_doc);
       
       // v5.67: Differentiate between a simple OTA patch (TRG -> TRG) and a cross-architecture flash (TWS -> TRG)
       // v7.01: on the old-form names, so TRG9 (6.64) and TRGE (7.01) are the same type
       const char *p1 = strchr(unit_doc, '-');
       const char *p2 = strchr(last_doc, '-');
-      bool isCrossFlash = true;
+      // v7.07: an empty or damaged firmware.doc (a power cut while it was written) is not another type:
+      // it wiped every record, the backlog and the day's total
+      bool isCrossFlash = (last_doc[0] != '\0' && p2 != NULL);
       if (p1 && p2) {
           int len1 = p1 - unit_doc;
           int len2 = p2 - last_doc;
@@ -1339,6 +1334,17 @@ void setup() {
       } else {
           debugln("[OTA] Minor version update detected. Preserving backlog data intact.");
       }
+      // v7.07: written after the wipe (a power cut in the middle of it wipes again at the next start; written
+      // first, the next start saw the same type and kept the old type's records)
+      File verTemp1 = SPIFFS.open("/firmware.doc", FILE_WRITE);
+      if (!verTemp1) {
+        debugln("Failed to open firmware.doc for writing");
+      } else { // v7.67: Guard null deref
+        verTemp1.print(unit_doc);   // v7.01: in the form 6.64 and older read (unit_doc_name)
+        verTemp1.close();
+      }
+      debug("Firmware ver stored in SPIFFS is ");
+      debugln(unit_doc);
 
     }
   } else {
@@ -1388,20 +1394,14 @@ void setup() {
   // This prevents the scheduler from reading uninitialized ULP RAM or stale 
   // [ULP Preservation]: Preserve ULP pulse counts on Deep Sleep, SW Reset, and HW Reset.
   // Only reset counts to 0 on cold Power-On Reset (POWERON_RESET).
-  uint16_t preserved_rf = (rr == POWERON_RESET) ? 0 : rf_count.val;
-#if (SYSTEM == 1) || (SYSTEM == 2) || (SYSTEM == 3)
-  uint32_t preserved_wind = (rr == POWERON_RESET) ? 0 : wind_count.val;
-#endif
+  // v7.07: the counts were read here and written back after the program load: a tip counted in between
+  // (tens of ms at every wake) was lost. The load does not touch them (words 512+, the program is below
+  // 128); a power-on zeroes them in ULP_COUNTING (ulp_rain_state_poweron).
 
   debugf("[ULP] Sampling Period set to %dus (%dHz)\n", ULP_WAKEUP_TC, 1000000/ULP_WAKEUP_TC);
   ULP_COUNTING(ULP_WAKEUP_TC);
   debugln("ULP Program loaded and started.");
 
-  // Safely restore the physical counts back into the fresh ULP memory block
-  rf_count.val = preserved_rf;
-#if (SYSTEM == 1) || (SYSTEM == 2) || (SYSTEM == 3)
-  wind_count.val = preserved_wind;
-#endif
 
   // v7.94: FINAL HARDWARE ANCHOR
   // We MUST anchor the 'last_raw' counters to the CURRENT hardware state

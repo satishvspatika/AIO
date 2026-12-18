@@ -35,7 +35,8 @@
 #define OTA_STOP_BEFORE_SLOT_S 120      // no new piece this close to the next slot boundary (the unit
                                         // wakes 2 min after it, so the next slot's record is not delayed)
 #define OTA_INSTALL_NEEDS_S 120         // check + restart need this much before the boundary
-#define OTA_CONFIRM_SLOTS 8             // a new image that delivers nothing in 2 h goes back
+#define OTA_CONFIRM_SLOTS 8             // a new image that delivers nothing in 2 h on the network goes back
+#define OTA_TRIAL_MAX_SLOTS 80          // v7.07: ... or in 20 h at all (before the 24 h healer restart)
 #define OTA_MAX_TRIAL_CRASHES 3         // crash restarts (panic, watchdog) of a new image before it goes back
 // v7.03 (user, 08/12/2026): no GPRS battery check for a download (some units have no divider, so the
 // reading can be meaningless). v7.04 (user): nor does Survival Mode keep the modem off in a slot the
@@ -499,8 +500,10 @@ void ota_confirm_step() {
     ota_save();
     esp_ota_mark_app_valid_cancel_rollback();   // for a bootloader that does have rollback
     debugln("[OTA] New firmware delivered data: confirmed.");
-  } else if (heal_undelivered_slots >= OTA_CONFIRM_SLOTS) {
-    ota_go_back("delivered nothing in 2 h", OTA_WHY_NODATA);
+  } else if (trial_missed_slots >= OTA_CONFIRM_SLOTS) {
+    ota_go_back("on the network 2 h, delivered nothing", OTA_WHY_NODATA);
+  } else if (heal_undelivered_slots >= OTA_TRIAL_MAX_SLOTS) {   // v7.07: also when it never reaches a network
+    ota_go_back("delivered nothing in 20 h", OTA_WHY_NODATA);
   }
 }
 

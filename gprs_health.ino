@@ -693,6 +693,7 @@ void get_registration() {
     diag_reg_count++;
     diag_consecutive_reg_fails = 0;
     reg_fail_slots = 0;   // v7.07
+    slot_reached_network = true;   // v7.07: OTA trial counting
     strcpy(diag_reg_fail_type, "NONE");
     if (time_taken > diag_reg_worst)
       diag_reg_worst = time_taken;

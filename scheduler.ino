@@ -230,6 +230,11 @@ void scheduler(void *pvParameters) {
       } else if (heal_undelivered_slots < 9999) {
         heal_undelivered_slots++;
       }
+      // v7.07: for a new image on trial only slots that reached the network count (a coverage gap of 2 h
+      // gave back a good image, which was then never taken again)
+      if (heal_slot_delivered || live_post_muted) trial_missed_slots = 0;
+      else if (slot_reached_network && trial_missed_slots < 9999) trial_missed_slots++;
+      slot_reached_network = false;
       ota_confirm_step(); // v6.56: confirms (or rolls back) a new image on trial
       heal_slot_delivered = false;
       }
@@ -1107,7 +1112,10 @@ void scheduler(void *pvParameters) {
         debug("Last sample No stored: ");
         debugln(last_sampleNo);
 
-        if (last_sampleNo == sampleNo) {
+        // v7.07: ">=": the clock was put back within the day (SMS, keypad, network), so this slot is in the file
+        // already: a second record with other values went to the server (user: the same data twice is
+        // acceptable, different data is not). The tips go to the next slot not yet in the file.
+        if (last_sampleNo >= sampleNo) {
           debugln("Duplicate sample detected (RF). Data already logged.");
           // v7.02: this slot is already in the file (a restart inside the slot): the tips just
           // taken were not recorded, so they go back to the next slot (not lost, not counted twice)
@@ -1187,7 +1195,10 @@ void scheduler(void *pvParameters) {
         debugln(last_sampleNo);
 
         // CHECK FOR DUPLICATE SAMPLE
-        if (last_sampleNo == sampleNo) {
+        // v7.07: ">=": the clock was put back within the day (SMS, keypad, network), so this slot is in the file
+        // already: a second record with other values went to the server (user: the same data twice is
+        // acceptable, different data is not). The tips go to the next slot not yet in the file.
+        if (last_sampleNo >= sampleNo) {
           debugln("Duplicate sample detected (TWS). Data already logged for "
                   "this interval.");
           data_writing_initiated = 0;
@@ -1202,16 +1213,16 @@ void scheduler(void *pvParameters) {
         // Fields: sampleNo(0), date(1), time(2), temp(3), hum(4),
         // ws(5), wd(6)
         for (int i = 0; i < 3 && p; i++)
-          p = strchr(p + 1, ',');
+          if (p) p = strchr(p + 1, ','); // v7.07: guarded (a cut line crashed TWS units every slot)
         if (p) {
           last_instTemp = atof(p + 1);
-          p = strchr(p + 1, ',');
+          if (p) p = strchr(p + 1, ','); // v7.07: guarded (a cut line crashed TWS units every slot)
           if (p)
             last_instHum = atof(p + 1);
-          p = strchr(p + 1, ',');
+          if (p) p = strchr(p + 1, ','); // v7.07: guarded (a cut line crashed TWS units every slot)
           if (p)
             last_AvgWS = atof(p + 1);
-          p = strchr(p + 1, ',');
+          if (p) p = strchr(p + 1, ','); // v7.07: guarded (a cut line crashed TWS units every slot)
           if (p)
             last_instWD = atof(p + 1);
 
@@ -1243,7 +1254,10 @@ void scheduler(void *pvParameters) {
 
 #if SYSTEM == 2 || SYSTEM == 3
         last_sampleNo = atoi(content_buf);
-        if (last_sampleNo == sampleNo) {
+        // v7.07: ">=": the clock was put back within the day (SMS, keypad, network), so this slot is in the file
+        // already: a second record with other values went to the server (user: the same data twice is
+        // acceptable, different data is not). The tips go to the next slot not yet in the file.
+        if (last_sampleNo >= sampleNo) {
           debugln("Duplicate sample detected (TWSRP).");
           last_sched_rf_pulses_32 -= captured_rf; // v7.02: tips back to the next slot (see TRG)
           data_writing_initiated = 0;
@@ -1258,7 +1272,7 @@ void scheduler(void *pvParameters) {
         // Fields: sampleNo(0), date(1), time(2), cum_rf(3), temp(4), hum(5),
         // ws(6), wd(7)
         for (int i = 0; i < 3 && p; i++)
-          p = strchr(p + 1, ',');
+          if (p) p = strchr(p + 1, ','); // v7.07: guarded (a cut line crashed TWS units every slot)
         if (p) {
           last_cumRF = atof(p + 1);
 
@@ -1285,16 +1299,16 @@ void scheduler(void *pvParameters) {
               diag_rain_reset = true;
             }
           }
-          p = strchr(p + 1, ',');
+          if (p) p = strchr(p + 1, ','); // v7.07: guarded (a cut line crashed TWS units every slot)
           if (p)
             last_instTemp = atof(p + 1);
-          p = strchr(p + 1, ',');
+          if (p) p = strchr(p + 1, ','); // v7.07: guarded (a cut line crashed TWS units every slot)
           if (p)
             last_instHum = atof(p + 1);
-          p = strchr(p + 1, ',');
+          if (p) p = strchr(p + 1, ','); // v7.07: guarded (a cut line crashed TWS units every slot)
           if (p)
             last_AvgWS = atof(p + 1);
-          p = strchr(p + 1, ',');
+          if (p) p = strchr(p + 1, ','); // v7.07: guarded (a cut line crashed TWS units every slot)
           if (p)
             last_instWD = atof(p + 1);
 
@@ -1419,7 +1433,13 @@ void scheduler(void *pvParameters) {
             String fName = f.name();
             if (!fName.startsWith("/")) fName = "/" + fName; // v7.04: name() has no '/' in core 3.x
             // Identify daily log files: e.g. TWS1931_20260324.txt
-            if (fName.indexOf("_20") != -1 && fName.endsWith(".txt")) {
+            // v7.07: a day file ends in _YYYYMMDD.txt ("_20" anywhere also took lastrecorded_2012.txt of a
+            // station 2000-2099 when no old day file was left)
+            const int fl = fName.length();
+            bool day_name = fl > 13 && fName.endsWith(".txt") && fName.charAt(fl - 13) == '_' &&
+                            fName.substring(fl - 12, fl - 10) == "20";
+            for (int k = fl - 12; day_name && k < fl - 4; k++) day_name = isDigit(fName.charAt(k));
+            if (day_name) {
               // v5.70 FIX H-05: Absolute protection for current active log
               if (fName != cur_file &&
                   (oldest_file == "" || fName < oldest_file)) {
@@ -1465,8 +1485,7 @@ void scheduler(void *pvParameters) {
           live_mark_set(met_day_key(rf_cls_yy, rf_cls_mm, rf_cls_dd), sampleNo); // v7.06
         }
 
-        // v7.06: "&& last_sampleNo < sampleNo": after a power-on with a later slot already in the file (the clock
-        // was put back) the loop below ran no times, and this slot's record was never made
+        // v7.06: "&& last_sampleNo < sampleNo" (v7.07: a slot at or before the file's last one no longer gets here)
         if ((sampleNo - last_sampleNo > 1) || (skip_primary_http && last_sampleNo < sampleNo)) {
           debugln("Gap filling for loop started... ");
           for (int q = last_sampleNo + 1; q <= sampleNo; q++) {

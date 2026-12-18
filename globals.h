@@ -631,7 +631,9 @@ extern RTC_DATA_ATTR int current_year, current_month, current_day, current_hour,
     calib_year, calib_month, calib_day, calib_sts;
 extern RTC_DATA_ATTR int firmwareUpdated;
 extern RTC_DATA_ATTR int last_processed_sample_idx;
-extern RTC_DATA_ATTR int heal_undelivered_slots;   // v6.56 M-1
+extern RTC_DATA_ATTR int heal_undelivered_slots;
+extern RTC_DATA_ATTR int trial_missed_slots;
+extern volatile bool slot_reached_network;   // v6.56 M-1
 extern RTC_DATA_ATTR bool heal_slot_delivered;     // v6.56 M-1
 extern RTC_DATA_ATTR bool fresh_boot_check_done;
 extern RTC_DATA_ATTR bool apn_saved_this_sim;
