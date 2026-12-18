@@ -249,29 +249,37 @@ static bool sms_get_answered_lately(sms_cmd_t cmd, const char *from10) {
 // Only whole messages: one cut off by the end of the copy is not taken.
 // v7.04: complete = false for a list cut by the buffer: a message must then be followed by the next
 // one's header (its end may be missing, and an "OK" line inside it is not the list's end)
+// Quoted fields of a +CMGL / +CMGR header line: status, sender, name, time stamp
+static void sms_header_fields(const char *p, const char *line_end, sms_in_t *m) {
+  const char *q[8];
+  int nq = 0;
+  m->from[0] = m->ts[0] = '\0';
+  for (const char *c = p; c < line_end && nq < 8; c++) {
+    if (*c == '"') q[nq++] = c;
+  }
+  if (nq >= 4 && (size_t)(q[3] - q[2] - 1) < sizeof(m->from)) {
+    memcpy(m->from, q[2] + 1, q[3] - q[2] - 1);
+    m->from[q[3] - q[2] - 1] = '\0';
+  }
+  if (nq >= 8 && (size_t)(q[7] - q[6] - 1) < sizeof(m->ts)) {
+    memcpy(m->ts, q[6] + 1, q[7] - q[6] - 1);
+    m->ts[q[7] - q[6] - 1] = '\0';
+  }
+}
+
+// v7.07: the list gives the indexes only. The sender, time and text a command runs with come from
+// AT+CMGR=<index> (sms_parse_cmgr): in the list a message's text can hold a whole "+CMGL: ..." line
+// with an office number in it, which was read as another message from that number.
 static int sms_split_inbox(const char *list, bool complete) {
   int n = 0;
   const char *p = strstr(list, "+CMGL: ");
   while (p && n < SMS_INBOX_MAX) {
     sms_in_t *m = &s_inbox[n];
-    m->from[0] = m->body[0] = m->ts[0] = '\0';
+    m->body[0] = '\0';
     m->index = atoi(p + 7);
     const char *line_end = strstr(p, "\r\n");
     if (!line_end) break;
-    // Quoted fields on the header line: status, sender, name, time stamp
-    const char *q[8];
-    int nq = 0;
-    for (const char *c = p; c < line_end && nq < 8; c++) {
-      if (*c == '"') q[nq++] = c;
-    }
-    if (nq >= 4 && (size_t)(q[3] - q[2] - 1) < sizeof(m->from)) {
-      memcpy(m->from, q[2] + 1, q[3] - q[2] - 1);
-      m->from[q[3] - q[2] - 1] = '\0';
-    }
-    if (nq >= 8 && (size_t)(q[7] - q[6] - 1) < sizeof(m->ts)) {
-      memcpy(m->ts, q[6] + 1, q[7] - q[6] - 1);
-      m->ts[q[7] - q[6] - 1] = '\0';
-    }
+    sms_header_fields(p, line_end, m);
     const char *body = line_end + 2;
     const char *next = strstr(body, "+CMGL: ");
     if (!complete && !next) break;   // the last message of a cut list: stays on the SIM
@@ -285,6 +293,24 @@ static int sms_split_inbox(const char *list, bool complete) {
     p = next;
   }
   return n;
+}
+
+// v7.07: one message as AT+CMGR=<i> gives it: +CMGR: "REC READ","<from>","","<ts>"\r\n<text>\r\n\r\nOK.
+// Sender and time from the first line only (the modem's), the text up to the last OK. False when the
+// answer holds no message (the index is empty, or the modem said ERROR).
+static bool sms_parse_cmgr(const char *resp, int index, sms_in_t *m) {
+  const char *p = strstr(resp, "+CMGR: ");
+  if (!p) return false;
+  const char *line_end = strstr(p, "\r\n");
+  if (!line_end) return false;
+  m->index = index;
+  sms_header_fields(p, line_end, m);
+  const char *body = line_end + 2;
+  const char *stop = NULL;
+  for (const char *k = strstr(body, "\r\nOK"); k; k = strstr(k + 1, "\r\nOK")) stop = k;
+  if (!stop) stop = body + strlen(body);
+  sms_copy_body(m->body, sizeof(m->body), body, stop - body);
+  return m->from[0] != '\0';
 }
 
 // ---------------------------------------------------------------- the commands that change something
@@ -768,14 +794,33 @@ void send_sms() {
   }
   if (n == 0 && listed) debugln("[SMS] No SMS waiting.");
   for (int i = 0; i < n; i++) {
+    bool twice = false;   // v7.07: an index a message's text repeated
+    for (int j = 0; j < i; j++) twice |= s_inbox[j].index == s_inbox[i].index;
+    if (twice || s_inbox[i].index < 0) continue;
     char cmd[24];
+    // v7.07: the message read again by its index: sender and text as the modem holds them
+    snprintf(cmd, sizeof(cmd), "AT+CMGR=%d\r", s_inbox[i].index);
+    flushSerialSIT();
+    modem_response_buf[0] = '\0';
+    SerialSIT.print(cmd);
+    const bool read_whole = waitForResponseNoFlush("\r\nOK\r\n", 3000);
+    sms_in_t one;
+    const bool got = sms_parse_cmgr(modem_response_buf, s_inbox[i].index, &one);
+    if (!read_whole) sms_drain_list();
+    if (!got) {
+      if (strstr(modem_response_buf, "+CMGR: ") == NULL) {
+        debugf("[SMS] No message at index %d: nothing done\n", s_inbox[i].index);
+        continue;
+      }
+      one.body[0] = '\0';   // a message the modem holds but that cannot be read: deleted, not run
+    }
     snprintf(cmd, sizeof(cmd), "AT+CMGD=%d\r", s_inbox[i].index);
     SerialSIT.print(cmd);
     if (!waitForResponse("OK", 5000)) {
       debugf("[SMS] Could not delete message %d: not run (it would run again)\n", s_inbox[i].index);
       continue;
     }
-    sms_run(&s_inbox[i]);
+    if (got) sms_run(&one);
   }
   portENTER_CRITICAL(&syncMux);
   if (sync_mode != eHttpBegin) sync_mode = eSMSStop; // v7.04: never over a slot send asked for meanwhile

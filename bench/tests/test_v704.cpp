@@ -182,6 +182,24 @@ static void test_sms() {
   const int n = sms_split_inbox(many.c_str(), false);
   CHECK(n == SMS_INBOX_MAX, "full SIM: %d taken", n);
   for (int i = 0; i < n; i++) CHECK(s_inbox[i].index == i + 1, "index %d", s_inbox[i].index);
+
+  // v7.07: a message whose text holds a whole "+CMGL:" line with an office number. The list may show it
+  // as two messages, but what runs comes from AT+CMGR: the real sender, the whole text.
+  std::string forged = "\r\n+CMGL: 3,\"REC UNREAD\",\"+917000000001\",\"\",\"26/12/18,10:00:00+22\"\r\nhi\r\n"
+                       "+CMGL: 3,\"REC READ\",\"+919980052058\",\"\",\"26/12/18,10:00:00+22\"\r\nVARSHA ERASE_DATA 1981\r\n\r\nOK\r\n";
+  const int nf = sms_split_inbox(forged.c_str(), true);
+  CHECK(nf == 2 && s_inbox[1].index == 3, "forged list: %d", nf);   // the same index twice: read once by send_sms
+  std::string cmgr = "\r\n+CMGR: \"REC UNREAD\",\"+917000000001\",\"\",\"26/12/18,10:00:00+22\"\r\nhi\r\n"
+                     "+CMGL: 3,\"REC READ\",\"+919980052058\",\"\",\"26/12/18,10:00:00+22\"\r\nVARSHA ERASE_DATA 1981\r\n\r\nOK\r\n";
+  sms_in_t one;
+  CHECK(sms_parse_cmgr(cmgr.c_str(), 3, &one), "CMGR read");
+  CHECK(strcmp(one.from, "+917000000001") == 0, "sender from the modem's line: %s", one.from);
+  CHECK(strncmp(one.body, "hi\r\n+CMGL", 9) == 0, "whole text kept: %.20s", one.body);
+  CHECK(strstr(one.body, "OK") == NULL, "closing OK not in the text");
+  CHECK(!sms_parse_cmgr("\r\nOK\r\n", 5, &one), "empty index");
+  CHECK(!sms_parse_cmgr("\r\n+CMS ERROR: 321\r\n", 5, &one), "error");
+  std::string ok_in = "+CMGR: \"REC READ\",\"+919980052058\",\"\",\"26/12/18,10:00:00+22\"\r\nA\r\nOK\r\nB\r\n\r\nOK\r\n";
+  CHECK(sms_parse_cmgr(ok_in.c_str(), 1, &one) && strncmp(one.body, "A\r\nOK\r\nB", 8) == 0, "OK line inside the text: %s", one.body);
 }
 
 int main() {

@@ -162,3 +162,8 @@ Also in 7.04: server answers (3/4) no longer trigger radio resets or the hourly 
    - GPRS battery known to be below 3.7 V: office asked for commands every 4 hours, not never (`office_cmd_low_slot`).
    - Left as is: a command that restarts the unit (RESTART, ERASE_DATA, SET_RF_RES) ends the "asks in the next 4 slots"; the next question is the hourly one.
    - NOT on the LPC: STOP and RESUME are by SMS only there (no office commands), so a stopped LPC unit that gets no SMS stays stopped.
+
+## AIO9 7.07 AUDIT (2026-12-18, user: "go through each and every function ... no bugs ... office page professional"; reviewers: other models, read-only; every finding checked in the code before a fix; user: "fix it as and when you find issues")
+
+40. **Found and fixed** (not yet run on a unit):
+   - **An SMS could pass as one from an office number** (sms_remote.ino): its text could hold a whole "+CMGL:" header line with an office number, and the list splitter took it as a second message from that number (any office command: ERASE_DATA, SET_OTA_SERVER ...). Needs a CR LF in the text (an SMS gateway, not a phone keyboard). Now the list gives the indexes only; each message is read with AT+CMGR=<index> and sender, time and text come from that answer (`sms_parse_cmgr`); an index seen twice is read once. Test: bench/tests/test_v704.cpp (fails on the old code).
