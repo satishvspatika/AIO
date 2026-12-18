@@ -222,24 +222,30 @@ static bool sms_seen_before(const sms_in_t *m) {
 }
 
 // A GET_ answered to the same sender less than SMS_GET_REPEAT_MIN ago: the answer would be the same
+static bool sms_answered_within(uint8_t key, const char *from10, uint32_t window_min);
 static bool sms_get_answered_lately(sms_cmd_t cmd, const char *from10) {
   if (cmd != SMS_CMD_GET_STATUS && cmd != SMS_CMD_GET_GPS && cmd != SMS_CMD_GET_CONFIG && cmd != SMS_CMD_GET_NUM) {
     return false;
   }
+  return sms_answered_within((uint8_t)cmd, from10, SMS_GET_REPEAT_MIN);
+}
+// v7.07: key 0xFE = a "NOT ALLOWED" reply: one an hour per number (a stranger's repeats each cost an SMS)
+#define SMS_KEY_NOT_ALLOWED 0xFE
+static bool sms_answered_within(uint8_t key, const char *from10, uint32_t window_min) {
   const uint32_t now = sms_now_minutes();
   int oldest = 0;
   const int n = sizeof(s_answered) / sizeof(s_answered[0]);
   for (int i = 0; i < n; i++) {
     sms_answered_t *a = &s_answered[i];
-    if (now && a->num[0] && a->cmd == (uint8_t)cmd && strcmp(a->num, from10) == 0 && now >= a->at_min &&
-        now - a->at_min < SMS_GET_REPEAT_MIN) {
+    if (now && a->num[0] && a->cmd == key && strcmp(a->num, from10) == 0 && now >= a->at_min &&
+        now - a->at_min < window_min) {
       debugf("[SMS] Same request from %s %u min ago: not answered\n", from10, (unsigned)(now - a->at_min));
       return true;
     }
     if (!a->num[0] || a->at_min < s_answered[oldest].at_min) oldest = i;
   }
   memcpy(s_answered[oldest].num, from10, 11);
-  s_answered[oldest].cmd = (uint8_t)cmd;
+  s_answered[oldest].cmd = key;
   s_answered[oldest].at_min = now;
   return false;
 }
@@ -688,6 +694,7 @@ static void sms_run(sms_in_t *m) {
   debugf("[SMS] Command %d from %s, value '%s'\n", (int)cmd, from10, arg);
 
   if (sms_cmd_needs_office(cmd) && !office_has(nums, m->from)) {
+    if (sms_answered_within(SMS_KEY_NOT_ALLOWED, from10, 60)) return;
     snprintf(out, osz, "STN %s: NOT ALLOWED from %s (office numbers only)", stn, from10);
     sms_reply(m->from, out);
     return;
@@ -714,7 +721,19 @@ static void sms_run(sms_in_t *m) {
     // already sent. Aged by the network's clock, not this unit's (which may be what is wrong).
     char net14[16];
     long set_age = 0;
-    if (sms_network_ts14(net14) && sms_age_minutes(m->ts, net14, &set_age) && set_age > SMS_SET_TIME_MAX_AGE_MIN) {
+    // v7.07: no network time: aged by this unit's clock when that is valid (the check was skipped)
+    bool have_now = sms_network_ts14(net14);
+    if (!have_now) {
+      int y, mo, d, h, mi, se;
+      portENTER_CRITICAL(&rtcTimeMux);
+      y = current_year; mo = current_month; d = current_day; h = current_hour; mi = current_min; se = current_sec;
+      portEXIT_CRITICAL(&rtcTimeMux);
+      if (y >= 2025 && y < 2100) {
+        snprintf(net14, sizeof(net14), "%04d%02d%02d%02d%02d%02d", y, mo, d, h, mi, se);
+        have_now = true;
+      }
+    }
+    if (have_now && sms_age_minutes(m->ts, net14, &set_age) && set_age > SMS_SET_TIME_MAX_AGE_MIN) {
       snprintf(out, osz, "STN %s TIME NOT SET: SMS was %ld min old. Send it again", stn, set_age);
     } else {
       cmd_change(cmd, arg, out, osz);

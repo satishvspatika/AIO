@@ -15,7 +15,7 @@ cut_ '/^static bool body_is_foreign_page/,/^}/p' gprs_http.ino page.inc
 cut_ '/^static int resend_range/,/^}/p' sms_remote.ino resend.inc
 cut_ '/^static void unit_doc_name/,/^}/p;/^static bool changed_to_bihar/,/^}/p;/^static const char .unit_network/,/^}/p;/^static bool changed_network/,/^}/p' AIO9_5.0.ino bih.inc
 cut_ '/---- v7.04 backlog answer handling/,/---- end of v7.04 backlog answer handling/p' gprs_http.ino bk.inc
-grep '^#define BACKLOG_STRIKES_MAX' $R/globals.h > "$T/bk_def.inc"
+grep -E '^#define BACKLOG_(STRIKES|NOANSWER)_MAX' $R/globals.h > "$T/bk_def.inc"
 cut_ '/^static void sms_header_fields/,/^}/p;/^static int sms_split_inbox/,/^}/p;/^static bool sms_parse_cmgr/,/^}/p' sms_remote.ino sms.inc
 cc -c -I$R $R/sms_cmd.c -o "$T/sms_cmd.o" || bad=$((bad+1))
 run sim_rain      "$CC -O2 -DSYSTEM=0 sim_rain.c -o $T/a && $T/a"

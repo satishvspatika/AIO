@@ -35,8 +35,9 @@ struct Server {
   std::vector<std::string> stored;       // what the server kept, in order
   bool down = false;                     // answers every record with 4 (e.g. HTTP 500)
   bool no_net = false;                   // no answer at all (0)
+  std::set<std::string> never_answered;  // v7.07: this record never gets an answer
   int send(const std::string &r) {
-    if (no_net) return 0;
+    if (no_net || never_answered.count(r)) return 0;
     if (down || refuse_answered.count(r)) return 4;
     if (reject.count(r)) return 3;
     stored.push_back(r);
@@ -78,7 +79,7 @@ static void test_action_table() {
   CHECK(bk_answer_action(1, true, 7, &k, &n) == BK_SENT, "1");
   CHECK(bk_answer_action(2, true, 7, &k, &n) == BK_SKIP, "2");
   CHECK(bk_answer_action(3, false, 7, &k, &n) == BK_SET_ASIDE, "3 even without a delivery");
-  CHECK(bk_answer_action(0, true, 7, &k, &n) == BK_STOP && n == 0, "0 stops, no strike");
+  CHECK(bk_answer_action(0, false, 7, &k, &n) == BK_STOP && n == 0, "0 with nothing delivered: no strike");
   CHECK(bk_answer_action(4, false, 7, &k, &n) == BK_STOP && n == 0, "4 without a delivery: no strike");
   CHECK(bk_answer_action(4, true, 7, &k, &n) == BK_STOP && n == 1, "strike 1");
   CHECK(bk_answer_action(4, true, 7, &k, &n) == BK_STOP && n == 2, "strike 2");
@@ -90,10 +91,24 @@ static void test_action_table() {
   bk_answer_action(4, true, 7, &k, &n);
   bk_answer_action(4, true, 7, &k, &n);
   CHECK(bk_answer_action(4, true, 8, &k, &n) == BK_STOP && n == 1 && k == 8, "another record starts at 1");
+  // v7.07: no answer while others got through: a strike, set aside at BACKLOG_NOANSWER_MAX
+  k = 0; n = 0;
+  for (int i = 1; i < BACKLOG_NOANSWER_MAX; i++)
+    CHECK(bk_answer_action(0, true, 9, &k, &n) == BK_STOP && n == i, "no-answer strike %d", i);
+  CHECK(bk_answer_action(0, true, 9, &k, &n) == BK_SET_ASIDE, "no answer %d slots: set aside", BACKLOG_NOANSWER_MAX);
   CHECK(bk_record_key("") != 0 && bk_record_key("a") != bk_record_key("b"), "key");
 }
 
 static void test_queue() {
+  // v7.07: one record that never gets an answer stopped the backlog for good
+  {
+    Server srv; Unit u;
+    for (int i = 0; i < 100; i++) u.queue.push_back(rec(i));
+    srv.never_answered.insert(rec(10));
+    for (int s = 0; s < 30; s++) { std::string l = "N" + std::to_string(s); u.slot(srv, &l); }
+    CHECK(u.ptr == u.queue.size(), "no-answer record: queue not drained (%zu of %zu)", u.ptr, u.queue.size());
+    CHECK(u.rejected.size() == 1 && u.rejected[0] == rec(10), "no-answer record set aside: %zu", u.rejected.size());
+  }
   // 1. one record answered with an error page in the middle of 300: before 7.04 nothing behind it
   //    was ever sent. Now: every other record delivered once, in order, the bad one set aside.
   {

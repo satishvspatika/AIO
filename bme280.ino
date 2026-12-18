@@ -53,6 +53,7 @@ void bmeTask(void *pvParameters) {
         vTaskDelay(20 / portTICK_PERIOD_MS); // Allow BME280 ADC conversion to complete
 
         float pres_raw = bme.readPressure(); // Read pressure in Pascals
+        static int bad_reads = 0;   // v7.07: in a row
 
         // Valid terrestrial pressure range: 700.0 hPa (70000 Pa) to 1150.0 hPa (115000 Pa)
         if (!isnan(pres_raw) && pres_raw >= 70000.0 && pres_raw <= 115000.0) {
@@ -73,6 +74,7 @@ void bmeTask(void *pvParameters) {
           for(int i=0; i<4; i++) for(int j=0; j<4-i; j++) 
             if(s[j]>s[j+1]) { float t=s[j]; s[j]=s[j+1]; s[j+1]=t; }
           float pres_pa = s[2];
+          bad_reads = 0;
 
           pressure = pres_pa / 100.0; // Raw Station Pressure in hPa
 
@@ -84,8 +86,16 @@ void bmeTask(void *pvParameters) {
           // UI String: Show Station Pressure and Sea Level Pressure
           snprintf(pres_str, sizeof(pres_str), "%.2f|%.2f", pressure,
                    sea_level_pressure);
-        } else if (!isnan(pres_raw)) {
-          debugf1("[BME] [WARN] Glitched pressure reading ignored: %.2f hPa\n", pres_raw / 100.0);
+        } else {
+          if (!isnan(pres_raw)) debugf1("[BME] [WARN] Glitched pressure reading ignored: %.2f hPa\n", pres_raw / 100.0);
+          // v7.07: 6 bad readings in a row (30 s): the sensor is gone (unplugged after the start), so the record
+          // gets the missing-value mark, not the last good pressure for ever
+          if (++bad_reads >= 6 && pressure != 0.0f) {
+            debugln("[BME] [WARN] No valid pressure for 30 s: reported as missing.");
+            pressure = 0.0;
+            sea_level_pressure = 0.0;
+            strcpy(pres_str, "NA");
+          }
         }
         xSemaphoreGive(i2cMutex);
       } else {

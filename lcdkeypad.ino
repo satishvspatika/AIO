@@ -1717,7 +1717,9 @@ void lcdkeypad(void *pvParameters) {
       portEXIT_CRITICAL(&syncMux);
 
       if (mode_check == eSMSStart || mode_check == eGPSStart || 
-          mode_check == eStartupGPS || cur_fld_no == FLD_LOG && cur_mode == eEditOn) {
+          mode_check == eStartupGPS ||
+          // v7.07: log view in edit only while keys are pressed (it kept the screen and the unit on until the 20-min restart)
+          (cur_fld_no == FLD_LOG && cur_mode == eEditOn && millis() - last_key_time < 180000)) {
         timerWrite(lcd_timer, 0);
       }
     }

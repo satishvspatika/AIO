@@ -494,7 +494,8 @@ void setup() {
   fsMutex = xSemaphoreCreateMutex(); // created free (v7.04: the extra give after it removed: it only failed)
 
   modemMutex = xSemaphoreCreateMutex(); // created free (v7.04: the extra give after it removed: it only failed)
-  if (!i2cMutex || !serialMutex || !fsMutex || !modemMutex) { // v7.04: no memory: every lock call would fail
+  liveMarkMutex = xSemaphoreCreateMutex(); // v7.07: the live mark is set and cleared by two tasks
+  if (!i2cMutex || !serialMutex || !fsMutex || !modemMutex || !liveMarkMutex) { // v7.04: no memory: every lock call would fail
     delay(1000);
     ESP.restart();
   }

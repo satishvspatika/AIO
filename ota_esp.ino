@@ -142,9 +142,11 @@ static void ota_save() {
 // cannot start while an OTA check, download or install is under way, and no OTA step starts during an SD install.
 static portMUX_TYPE spare_mux = portMUX_INITIALIZER_UNLOCKED;
 static volatile bool ota_step_running = false;
+// v7.07: the trial check (ota_confirm_step, scheduler task) uses the same state st: never both at once
+static volatile bool ota_confirm_running = false;
 static bool spare_claim_for_ota() {
   portENTER_CRITICAL(&spare_mux);
-  const bool ok = !sd_fw_installing;
+  const bool ok = !sd_fw_installing && !ota_confirm_running;
   if (ok) ota_step_running = true;
   portEXIT_CRITICAL(&spare_mux);
   return ok;
@@ -492,6 +494,12 @@ void ota_boot_init() {
 // Every slot (from the scheduler, never inside a critical section: this reads flash).
 void ota_confirm_step() {
   if (sd_fw_installing) return;        // v7.01: the slot it would go back to is being written from the SD card
+  portENTER_CRITICAL(&spare_mux);      // v7.07: not while the GPRS task is in an update step (next slot then)
+  const bool mine = !ota_step_running;
+  if (mine) ota_confirm_running = true;
+  portEXIT_CRITICAL(&spare_mux);
+  if (!mine) return;
+  struct Done { ~Done() { ota_confirm_running = false; } } done;
   ota_load();
   if (st.phase != 'T') return;
   if (heal_slot_delivered) {

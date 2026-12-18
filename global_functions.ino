@@ -1647,11 +1647,20 @@ static void live_mark_write(uint64_t v) {
   if (p.getULong64("m", 0) != v) p.putULong64("m", v);
   p.end();
 }
-void live_mark_set(uint32_t day, int slot) { live_mark_write((uint64_t)day * 100u + (unsigned)slot); }
+// v7.07: set and clear under liveMarkMutex (scheduler sets, GPRS task clears: a clear that read the old mark
+// could write 0 over the next slot's new one)
+SemaphoreHandle_t liveMarkMutex = NULL;
+void live_mark_set(uint32_t day, int slot) {
+  const bool got = liveMarkMutex && xSemaphoreTake(liveMarkMutex, pdMS_TO_TICKS(2000)) == pdTRUE;
+  live_mark_write((uint64_t)day * 100u + (unsigned)slot);
+  if (got) xSemaphoreGive(liveMarkMutex);
+}
 // slot: the one delivered or queued. Another slot's mark stays (a send that ran on into the next slot).
 void live_mark_clear(int slot) {
+  if (!liveMarkMutex || xSemaphoreTake(liveMarkMutex, pdMS_TO_TICKS(2000)) != pdTRUE) return; // the mark stays: queued again at worst (same record)
   const uint64_t v = live_mark_read();
   if (v != 0 && (int)(v % 100u) == slot) live_mark_write(0);
+  xSemaphoreGive(liveMarkMutex);
 }
 // Start of a slot (day, slot), before anything is written. Takes fsMutex.
 void live_mark_recover(uint32_t day, int slot) {

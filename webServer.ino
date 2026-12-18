@@ -52,7 +52,7 @@ void webServer(void *pvParameters) {
              i--)
           ap_pass_buf[i] = '\0';
         pf.close();
-        debugf1("[WiFi] Custom AP pass loaded from SPIFFS: %s\n", ap_pass_buf);
+        debugln("[WiFi] Custom AP pass loaded from SPIFFS."); // v7.07: the password is not printed
       }
       // v7.07: WPA2 needs 8 to 63 characters; an empty or short file gave an open network or no network
       if (strlen(ap_pass_buf) < 8) {
@@ -189,6 +189,7 @@ void handleRoot() { // v5.70 STREAMING
   char dateStr[20];
   snprintf(dateStr, sizeof(dateStr), "%04d%02d%02d", rYear, rMonth, rDay);
   filesToTry[0] = "/" + String(station_name) + "_" + String(dateStr) + ".txt";
+  if (cur_file[0] == '/') filesToTry[0] = String(cur_file);   // v7.07: the file the scheduler writes now
 
   // Previous file as fallback
   previous_date(&rDay, &rMonth, &rYear);
@@ -567,6 +568,17 @@ void handleRoot() { // v5.70 STREAMING
                      "class='value' style='color:#666'>" +
                      rec_rf + " mm</div></div>");
 #endif
+#if SYSTEM == 1 || SYSTEM == 2 || SYSTEM == 3
+  // v7.07: the weather values of the last record (a TWS showed an empty section)
+  server.sendContent("<div class='card'><div class='label'>Temp</div><div class='value' style='color:#666'>" +
+                     rec_temp + " &deg;C</div></div>");
+  server.sendContent("<div class='card'><div class='label'>Humidity</div><div class='value' style='color:#666'>" +
+                     rec_hum + " %</div></div>");
+  server.sendContent("<div class='card'><div class='label'>Wind Speed</div><div class='value' style='color:#666'>" +
+                     rec_ws + " m/s</div></div>");
+  server.sendContent("<div class='card'><div class='label'>Wind Dir</div><div class='value' style='color:#666'>" +
+                     rec_wd + " &deg;</div></div>");
+#endif
   server.sendContent("</div>");
 
   // --- SECTION 3: SYSTEM DIAGNOSTICS ---
@@ -683,8 +695,10 @@ void handleFileList() {
 
   // --- Logic for Hierarchy vs Search ---
 
-  File root = SPIFFS.open("/");
-  File file = root.openNextFile();
+  // v7.07: the walk under the file lock (a file deleted in the middle of the walk could stop it)
+  const bool fs_locked = xSemaphoreTake(fsMutex, pdMS_TO_TICKS(3000)) == pdTRUE;
+  File root = fs_locked ? SPIFFS.open("/") : File();
+  File file = root ? root.openNextFile() : File();
   int count = 0;
 
   // v7.06: the search lists the files it finds (it listed none), and the first file in flash is no longer skipped
@@ -795,6 +809,12 @@ void handleFileList() {
   // Cleanup any active root traversers
   if (file)
     file.close();
+  if (root)
+    root.close();
+  if (fs_locked)
+    xSemaphoreGive(fsMutex);
+  else
+    html += "<p>Busy: try again in a minute.</p>";
 
   html += "<br>";
   if (month != "") {
@@ -817,6 +837,29 @@ void handleFileList() {
 
 // --- Handle File Download (/download?file=...) ---
 // --- Handle File Download (/download?file=...) ---
+// v7.07: a file to the browser in 1 KB pieces, each read under fsMutex. The file was streamed with no lock while
+// the scheduler could write the same day file, and holding the lock for a whole slow transfer would stop slots.
+static bool web_send_file(const String &path) {
+  static char buf[1025];   // only this task uses it
+  size_t off = 0;
+  for (int pieces = 0; pieces < 4096; pieces++) {
+    if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(3000)) != pdTRUE) return false;
+    int len = 0;
+    File f = SPIFFS.open(path, FILE_READ);
+    if (f) {
+      if (f.seek(off)) len = f.read((uint8_t *)buf, sizeof(buf) - 1);
+      f.close();
+    }
+    xSemaphoreGive(fsMutex);
+    if (len <= 0) return true;
+    buf[len] = '\0';
+    off += len;
+    server.sendContent(buf, len);
+    esp_task_wdt_reset();
+  }
+  return true;
+}
+
 void handleFileDownload() {
   if (server.hasArg("file")) {
     String fileName = server.arg("file");
@@ -831,7 +874,6 @@ void handleFileDownload() {
       fileName = "/" + fileName;
 
     if (SPIFFS.exists(fileName)) {
-      File file = SPIFFS.open(fileName, "r");
       // Force filename for download
       String downloadName = fileName;
       if (downloadName.startsWith("/"))
@@ -844,8 +886,10 @@ void handleFileDownload() {
 
       server.sendHeader("Content-Disposition",
                         "attachment; filename=\"" + downloadName + "\"");
-      server.streamFile(file, "text/plain"); // Send as text/plain
-      file.close();
+      server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+      server.send(200, "text/plain", "");
+      web_send_file(fileName);   // v7.07
+      server.sendContent("");    // end of the chunked answer
       return;
     }
   }
@@ -867,8 +911,6 @@ void handleFileView() {
       fileName = "/" + fileName;
 
     if (SPIFFS.exists(fileName)) {
-      File file = SPIFFS.open(fileName, "r");
-
       // Header
       server.setContentLength(CONTENT_LENGTH_UNKNOWN);
       server.send(200, "text/html", "");
@@ -942,13 +984,7 @@ void handleFileView() {
 
       server.sendContent("<pre id='fileContent'>");
 
-      // Stream content in chunks to preserve heap
-      char buf[512];
-      while (file.available()) {
-        int len = file.readBytes(buf, sizeof(buf) - 1);
-        buf[len] = 0;
-        server.sendContent(buf);
-      }
+      web_send_file(fileName);   // v7.07: in pieces, each under the file lock
 
       // --- CSV LEGEND HEADER AT BOTTOM ---
       String legend =
@@ -996,7 +1032,7 @@ void handleFileView() {
                          s_blist + "</a>");
       server.sendContent(" <a href='/' class='btn btn-back'>" + s_bhome +
                          "</a></body></html>");
-      file.close();
+      server.sendContent("");
       return;
     }
   }
@@ -1056,7 +1092,8 @@ void handleViewLog() {
   String result = s_dnf + " Date: " + dateInput + " Time: " + timeInput +
                   " (Searched in: " + searchFileName + ")";
 
-  if (SPIFFS.exists(searchFileName)) {
+  const bool search_locked = xSemaphoreTake(fsMutex, pdMS_TO_TICKS(3000)) == pdTRUE;   // v7.07
+  if (search_locked && SPIFFS.exists(searchFileName)) {
     File f = SPIFFS.open(searchFileName, FILE_READ);
     String searchPattern =
         "," + timeInput +
@@ -1193,6 +1230,7 @@ void handleViewLog() {
     }
     f.close();
   }
+  if (search_locked) xSemaphoreGive(fsMutex);
 
   String html = "<!DOCTYPE html><html><head><meta charset='UTF-8'><meta "
                 "name='viewport' "

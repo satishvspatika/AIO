@@ -243,6 +243,7 @@ void gprs_bat_slot_close(bool delivered); // scheduler, start of the next slot
 // to /rejected.txt and the queue goes on. Before 7.04 such a record stopped the queue at the same
 // place every slot, for good. Records the server rejects outright (3) go there at once.
 #define BACKLOG_STRIKES_MAX 3
+#define BACKLOG_NOANSWER_MAX 8   // v7.07: no answer, while other records got through, 8 slots: set aside
 #define BACKLOG_REJECTED_MAX_BYTES 16384   // /rejected.txt + /rejected_old.txt: at most 2 x this
 bool backlog_append_locked(const char *line);   // global_functions.ino; caller holds fsMutex
 bool backlog_set_aside(const char *rec, long next_record_pos, long cut_at_fetch);
@@ -623,7 +624,8 @@ extern RTC_DATA_ATTR int last_processed_sample_idx;
 extern RTC_DATA_ATTR int heal_undelivered_slots;
 extern RTC_DATA_ATTR int trial_missed_slots;
 extern volatile bool slot_reached_network;
-extern volatile bool spiffs_ready;   // v6.56 M-1
+extern volatile bool spiffs_ready;
+extern SemaphoreHandle_t liveMarkMutex;   // v6.56 M-1
 extern RTC_DATA_ATTR bool heal_slot_delivered;     // v6.56 M-1
 extern RTC_DATA_ATTR bool fresh_boot_check_done;
 extern RTC_DATA_ATTR bool apn_saved_this_sim;

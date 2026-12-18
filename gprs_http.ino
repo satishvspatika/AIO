@@ -44,7 +44,7 @@ enum { BK_SENT, BK_SKIP, BK_SET_ASIDE, BK_STOP }; // int: the Arduino build's pr
 //   3 rejected outright: set aside at once (v6.56 H-2 skipped it)
 //   4 answered, not accepted: a strike if delivered_this_slot (else the server itself may be failing:
 //     stop, no strike); set aside at the BACKLOG_STRIKES_MAX-th strike, else stop until next slot
-//   0 (no answer): stop, the network failed
+//   0 (no answer): stop; a strike too when something else was delivered this slot (v7.07)
 // The strike count is kept for one record at a time (key), so one strike a slot at most: the loop
 // stops after a strike.
 static int bk_answer_action(int code, bool delivered_this_slot, uint32_t key, uint32_t *strike_key,
@@ -65,6 +65,17 @@ static int bk_answer_action(int code, bool delivered_this_slot, uint32_t key, ui
     }
     if (*strike_n < 255) (*strike_n)++;
     return (*strike_n >= BACKLOG_STRIKES_MAX) ? BK_SET_ASIDE : BK_STOP;
+  case 0:
+    // v7.07: no answer to this record in a slot where something else got through: a strike as well, set aside
+    // (kept in /rejected.txt) at the BACKLOG_NOANSWER_MAX-th. A record that always breaks the connection
+    // stopped the backlog for good.
+    if (!delivered_this_slot) return BK_STOP;
+    if (key != *strike_key) {
+      *strike_key = key;
+      *strike_n = 0;
+    }
+    if (*strike_n < 255) (*strike_n)++;
+    return (*strike_n >= BACKLOG_NOANSWER_MAX) ? BK_SET_ASIDE : BK_STOP;
   default:
     return BK_STOP;
   }

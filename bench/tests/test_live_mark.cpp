@@ -17,9 +17,10 @@ static int fails;
 #define pdTRUE 1
 #define pdMS_TO_TICKS(x) (x)
 #define BACKLOG_MAX_RECORDS 2976
-static int fsMutex, held, lock_busy;
-static int xSemaphoreTake(int, int) { if (lock_busy) return 0; CHECK(!held); held = 1; return 1; }
-static void xSemaphoreGive(int) { CHECK(held); held = 0; }
+typedef int SemaphoreHandle_t;
+static int fsMutex = 1, held, lock_busy;   // v7.07: liveMarkMutex (any other handle) is always free here
+static int xSemaphoreTake(int h, int) { if (h != fsMutex) return 1; if (lock_busy) return 0; CHECK(!held); held = 1; return 1; }
+static void xSemaphoreGive(int h) { if (h != fsMutex) return; CHECK(held); held = 0; }
 static std::map<std::string, std::string> fs;
 static int write_fails;
 enum { FILE_READ, FILE_APPEND };
@@ -60,6 +61,7 @@ static const uint32_t DAY = 20261217;
 static const char *DF = "/1922_20261217.txt";
 
 int main() {
+  liveMarkMutex = 2;
   // cut off at each step; the next start is in the same slot or the next one
   for (int step = 0; step <= 5; step++) for (int same = 0; same < 2; same++) {
     fs.clear(); nvs.clear(); fs[DF] = rec(5) + rec(6);

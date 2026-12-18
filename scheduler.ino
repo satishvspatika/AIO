@@ -2874,12 +2874,18 @@ void scheduler(void *pvParameters) {
                 // Give)
                 if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(5000)) == pdTRUE) {
                   File file3_p = SPIFFS.open(temp_file, FILE_APPEND);
+                  bool fill_written = false;   // v7.07
                   if (file3_p) {
-                    file3_p.print(append_text);
+                    fill_written = file3_p.print(append_text) == strlen(append_text);
                     file3_p.close();
                   }
 
 #if FILLGAP == 1
+                  // v7.07: queued only when it is in the day file: otherwise the next fill made this slot again,
+                  // perhaps with other values, and the server got two different records for it
+                  if (!fill_written) {
+                    debugf("[SCHED] [ERR] Previous-day slot %d not written: not queued\n", q);
+                  } else
                   // v7.04: a previous day's slot. It was checked against last_unsent_sampleNo, which is
                   // TODAY's slot number: a previous-day slot with the same number was never queued, and
                   // marking it (ending at 95) could queue today's record a second time. Each of these is
