@@ -982,6 +982,7 @@ static void office_cmd_question(char *out, size_t n, const char *stn, char z[17]
     const size_t l = strlen(out);
     snprintf(out + l, n - l, "&z=%s&h=%.16s", z, sig);
   }
+  health_append_hourly(out, n);   // u=: battery, slots sent today, records waiting
 }
 
 // Once an hour, the slot by station number (as the update check), and while somebody is at work on this station

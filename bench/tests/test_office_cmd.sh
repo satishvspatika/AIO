@@ -111,6 +111,16 @@ want "sim: new SIM clears the old number" '^\|89911111111111111111$' "$(db "sele
 want "sim: SIM change in the events" 'SIM changed' "$(db "select text from events order by id desc limit 3")"
 curl -s "$U/lpc/check?id=$K&p=11&cc=00000000&v=7.07&c=AAAA1111&s=0&t=00000000&w=0&bv=4.0&sim=89911111111111111111&mob=5754100012345" > /dev/null
 want "sim: M2M number from the report" '^5754100012345\|unit$' "$(db "select mobile,mobile_src from stations where key='$K'")"
+# 19 Dec 2026: battery, slots sent today and records waiting with the hourly question
+MET=$(python3 -c 'import time;print(time.strftime("%Y%m%d",time.gmtime(time.time()+19800+86400-31500)))')
+hour() { HOURLY=$1 "$T/oc" $P 19 > /dev/null; curl -s -b "$J" "$U/live?k=$K"; }
+want "hourly: count against the slots due" '"hourly": "1 of [0-9]+ slots sent today, 3 waiting, battery 4\.05 V"' "$(hour "4.05,$MET,1,3")"
+want "hourly: 96 sent is never over the slots due" '"96 of 96 slots sent today' "$(hour "4.05,$MET,96,0")"
+want "hourly: wrong unit date, no count" '"hourly": "0 waiting, battery 3\.90 V"' "$(hour "3.90,20200101,5,0")"
+want "hourly: on the station page" 'At its last hourly contact' "$(curl -s -b "$J" "$U/s?k=$K")"
+want "hourly: in the station list" "js-hourly'>0 waiting" "$(curl -s -b "$J" "$U/?tab=stations&type=11")"
+hour "x<b>,1,2,3" > /dev/null; curl -s "$U/lpc/cmd?id=E001982&p=11&v=7.07&z=0123456789abcdef&u=1.11,$MET,1,1" > /dev/null
+want "hourly: damaged or unsigned not taken" '^3.90,20200101,5,0$' "$(db "select hourly from stations where key='$K'")"
 # 18 Dec 2026 office page safety
 code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
 want "post without the form token refused" '^403$' "$(code -b "$J" "$U/cmd" -d "stn=$K" -d cmd=STATUS)"

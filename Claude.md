@@ -200,3 +200,5 @@ Also in 7.04: server answers (3/4) no longer trigger radio resets or the hourly 
    - `ota_kept_to_report` had no limit: with the office down after an update, it was asked in every slot. Now 8 tries, then the twice-a-day check.
    - A stopped unit's update, confirmed by the office's answer, showed "On trial" up to 12 h: it now checks in once more too.
    - A USSD answer with a line break in its text was cut there and the number missed (`sim_cusd_complete`, sim_number.h; test_sim_number.c).
+
+43. **Battery, slots sent today and records waiting with the hourly question** (2026-12-19, user). One field on the question the unit already asks (`u=<battery>,<MET day>,<slots sent>,<waiting>`, `health_append_hourly`, health_day.ino): no extra connection. Office page (AIO_LPC lpc_ota.py `hourly_text`): "21 of 21 slots sent today, 0 waiting, battery 4.05 V" on the station page and in the station list, against the slots due by then; taken from a signed question only. The hourly question itself stays hourly (user; measured 0-2 s each on 001981). Test: bench/tests/test_office_cmd.sh. Not yet run on a unit.

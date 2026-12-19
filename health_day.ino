@@ -318,6 +318,14 @@ void health_append_status(char *out, size_t n) {
   hd_addf(out, n, "now", "%04d-%02d-%02d %02d:%02d", y, mo, d, h, mi);
 }
 
+// v7.07 (user, 19 Dec 2026): with the hourly question to the office: battery, the MET day, its slots delivered so
+// far, records waiting. One short field: no extra connection.
+void health_append_hourly(char *out, size_t n) {
+  const uint32_t day = hd_now_day();
+  const hd_day_t *t = !day ? NULL : day == hd_cur.day ? &hd_cur : day == hd_prev.day ? &hd_prev : NULL;
+  hd_addf(out, n, "u", "%.2f,%lu,%u,%d", li_bat_val, (unsigned long)day, t ? (unsigned)t->sent : 0u, get_total_backlogs(false));
+}
+
 void health_append_report(char *out, size_t n) {
   const hd_day_t *t = &hd_prev;
   health_append_codes(out, n);

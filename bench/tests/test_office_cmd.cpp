@@ -104,6 +104,7 @@ static void hd_add(char *o, size_t n, const char *k, const char *v) {
 static void hd_addf(char *o, size_t n, const char *k, const char *f, ...) {
   char v[48]; va_list a; va_start(a, f); vsnprintf(v, sizeof v, f, a); va_end(a); hd_add(o, n, k, v);
 }
+static void health_append_hourly(char *o, size_t n) { hd_add(o, n, "u", getenv("HOURLY") ? getenv("HOURLY") : "4.05,20261219,21,0"); }
 static void health_append_status(char *o, size_t n) {
   for (auto kv : {"hs=NO_GPS.RAIN_SPIKE", "bv=4.07", "sv=10.48", "sig=-85", "net=2", "op=Airtel", "q=1", "sd=0", "rst=1",
                   "wdt=0", "clk=0", "pon=2", "last=2026-12-16 11:30", "now=2026-12-16 11:33"}) {
