@@ -496,7 +496,9 @@ void ota_boot_init() {
 // scheduler at the start of the next slot) makes the update step check in once more so the page shows "Updated"
 // at once; cleared by the office's answer. Before: the update step's own confirm was refused by the lock it holds
 // itself, the scheduler confirmed next slot, and with the trial over no check went: "On trial" up to 12 h.
-static RTC_DATA_ATTR bool ota_kept_to_report = false;
+// Counts the tries left (OTA_CONFIRM_SLOTS): with the office down for days it was asked in every slot; after that
+// the twice-a-day check tells it.
+static RTC_DATA_ATTR uint8_t ota_kept_to_report = 0;
 
 // REQUIRES: ota_step_running or ota_confirm_running set by the caller (st is not shared then)
 static void ota_confirm_locked() {
@@ -507,7 +509,7 @@ static void ota_confirm_locked() {
     st.crashes = 0;
     ota_save();
     esp_ota_mark_app_valid_cancel_rollback();   // for a bootloader that does have rollback
-    ota_kept_to_report = true;
+    ota_kept_to_report = OTA_CONFIRM_SLOTS;
     debugln("[OTA] New firmware delivered data: confirmed.");
   } else if (trial_missed_slots >= OTA_CONFIRM_SLOTS) {
     ota_go_back("on the network 2 h, delivered nothing", OTA_WHY_NODATA);
@@ -1167,11 +1169,12 @@ void ota_slot_step(int slot) {
   const int blen = ota_http_get(path, &body, &status);
   ota_server_note(blen >= 4 && status == 200 && strncmp((const char *)body, "OTA ", 4) == 0);
   char answer[80] = "";
+  if (ota_kept_to_report && st.phase != 'T') ota_kept_to_report--;   // one try used; an answer ends it below
   if (blen > 0 && status == 200) {
     snprintf(answer, sizeof(answer), "%.*s", blen < 79 ? blen : 79, (const char *)body);
     if (with_report && strncmp(answer, "OTA ", 4) == 0) health_report_sent();
     if (strncmp(answer, "OTA ", 4) == 0) office_cmd_misses = 0;   // v7.06: commands are asked for again
-    if (strncmp(answer, "OTA ", 4) == 0 && st.phase != 'T') ota_kept_to_report = false;   // v7.07: the office knows
+    if (strncmp(answer, "OTA ", 4) == 0 && st.phase != 'T') ota_kept_to_report = 0;   // v7.07: the office knows
   }
   // v7.04: a unit stopped by SMS (VARSHA STOP) sends no records, so a new image on trial could never
   // deliver one: it stayed on trial for good (neither kept nor given back) and checked every slot. For
@@ -1186,6 +1189,7 @@ void ota_slot_step(int slot) {
     st.crashes = 0;
     ota_save();
     esp_ota_mark_app_valid_cancel_rollback();
+    ota_kept_to_report = OTA_CONFIRM_SLOTS;   // v7.07: this check still said "on trial": the next slot's says kept
     debugln("[OTA] New firmware (sending stopped by SMS) reached the office: confirmed.");
   } else if (++muted_trial_misses >= OTA_CONFIRM_SLOTS) {
     muted_trial_misses = 0;

@@ -81,6 +81,19 @@ static inline int sim_hexval(char c)
     return -1;
 }
 
+/* The whole +CUSD: line is in resp: its line end, after the closing quote when it has a text. The text itself may
+ * hold line breaks ("Your number is\n94800..."): the first one was taken for the end, and the number was missed. */
+static inline bool sim_cusd_complete(const char *resp)
+{
+    const char *p = resp ? strstr(resp, "+CUSD:") : NULL;
+    if (!p) return false;
+    const char *eol = strpbrk(p, "\r\n");
+    const char *q1 = strchr(p, '"');
+    if (!q1 || (eol && eol < q1)) return eol != NULL;     /* no text */
+    const char *q2 = strchr(q1 + 1, '"');
+    return q2 && strpbrk(q2, "\r\n") != NULL;
+}
+
 /* AT+CUSD answer: +CUSD: <m>[,"<text>"[,<dcs>]]. The text (UCS2 hex decoded, other letters dropped) in out;
  * *m the network's code (0 done, 1 the network asks for more, 2 ended, 4 not supported). False: no answer line
  * or no text. */

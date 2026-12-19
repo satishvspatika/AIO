@@ -195,3 +195,8 @@ Also in 7.04: server answers (3/4) no longer trigger radio resets or the hourly 
    - **SIM_NUMBER** (new, user): office/SMS command; own number by AT+CNUM, or a USSD code the office gives (not roaming, 3 a day, AT+CUSD=2 always); test SMS only to an office number; ICCID (`sim=`) and number (`mob=`) in status and daily report. sim_number.h, test_sim_number.c. On 001981: the SIM stores no number; ICCID reported; test SMS delivered.
    - Office page (AIO_LPC): SIM_NUMBER command, station Mobile number / ICCID, typed-in number, SIM change noted, search by number (0c7263b, deployed); Cancel in the live lists had no form token (e8c1d5f, not pushed yet).
    - Open: automatic mobile numbers need a receiver with a known number (user rejected manual lists/codes): a spare board with a SIM at the office, or an SMS gateway number (user to choose).
+
+42. **Review of the changes made after the 7.07 audit** (2026-12-19, user: "review the changes made after the audit"; SIM_NUMBER, trial confirm, slots once, solar, wind, office page SIM part). Three small faults, no record or rain lost. Fixed, 24 host tests and 11 builds OK (v707rev), NOT in the production 7.07 on the six test units:
+   - `ota_kept_to_report` had no limit: with the office down after an update, it was asked in every slot. Now 8 tries, then the twice-a-day check.
+   - A stopped unit's update, confirmed by the office's answer, showed "On trial" up to 12 h: it now checks in once more too.
+   - A USSD answer with a line break in its text was cut there and the number missed (`sim_cusd_complete`, sim_number.h; test_sim_number.c).

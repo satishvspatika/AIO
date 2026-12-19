@@ -39,6 +39,12 @@ int main(void) {
   EXPECT(!strcmp(cusd("+CUSD: 1,\"1.Balance 2.Offers\",15\r\n", &m), "1.Balance 2.Offers") && m == 1);
   EXPECT(!strcmp(cusd("+CUSD: 0,\"abc", &m), "-"));                     // cut off: no closing quote
   EXPECT(!strcmp(cusd("OK", &m), "-") && m == -1);
+  // a text with line breaks: read to its closing quote, not to the first break
+  EXPECT(!sim_cusd_complete("+CUSD: 0,\"Your number is\n"));
+  EXPECT(!sim_cusd_complete("+CUSD: 0,\"Your number is\n9480012345\",15"));
+  EXPECT(sim_cusd_complete("OK\r\n+CUSD: 0,\"Your number is\n9480012345\",15\r\n"));
+  EXPECT(sim_cusd_complete("+CUSD: 4\r\n") && !sim_cusd_complete("+CUSD: 4") && !sim_cusd_complete("OK\r\n"));
+  EXPECT(!strcmp(pick(cusd("+CUSD: 0,\"Your number is\n9480012345\",15\r\n", &m)), "9480012345"));
   // a hex-looking plain text with dcs 15 is not decoded
   EXPECT(!strcmp(cusd("+CUSD: 0,\"1234\",15\r\n", &m), "1234"));
   // USSD codes and the command's value

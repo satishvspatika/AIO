@@ -433,13 +433,12 @@ static bool sim_ussd_allowed_today() {
   return ok;
 }
 
-// The rest of the line that starts at tag, read into modem_response_buf (ms at most)
-static void sim_read_line_rest(const char *tag, unsigned long ms) {
+// The rest of the +CUSD: answer, read into modem_response_buf (ms at most)
+static void sim_read_cusd_rest(unsigned long ms) {
   size_t len = strlen(modem_response_buf);
   const uint32_t t0 = millis();
   while (millis() - t0 < ms) {
-    const char *p = strstr(modem_response_buf, tag);
-    if (p && strpbrk(p, "\r\n")) return;
+    if (sim_cusd_complete(modem_response_buf)) return;
     while (SerialSIT.available() && len < sizeof(modem_response_buf) - 1) {
       char c = SerialSIT.read();
       modem_response_buf[len++] = c ? c : ' ';
@@ -496,7 +495,7 @@ static bool sim_number_find(const char *arg, char *out, size_t osz) {
       debugf("[SIM] USSD %s\n", ussd);
       SerialSIT.print(cmd);
       const bool got = waitForResponse("+CUSD:", 20000);
-      if (got) sim_read_line_rest("+CUSD:", 3000);
+      if (got) sim_read_cusd_rest(3000);
       const bool have_text = got && sim_cusd_text(modem_response_buf, text, sizeof(text), &m);
       if (have_text) debugf("[SIM] USSD answer (%d): %s\n", m, text);
       SerialSIT.print("AT+CUSD=2\r");   // always: a menu left open would hold the next USSD and some modems' SMS
