@@ -1,0 +1,20 @@
+ESP32 (AIO9) firmware test
+
+  /esp32-test              automatic checks (full), and a review of what changed since the last tested release
+  /esp32-test quick        automatic checks only: 3 main builds, about 30 seconds
+  /esp32-test full         before a release: all 11 builds and a strict compile, about 5 minutes;
+                          then the whole code reviewed area by area, and every special state checked for a way out
+  /esp32-test bench        tests on a real unit that you name: 24 hours untouched, power cut, SIM out, weak battery, updates, keys
+  /esp32-test help         this text
+
+You can add what to look at, in your own words:
+  /esp32-test check the battery handling
+  /esp32-test full, and look hard at mutexes and the modem
+  /esp32-test data <folder with day files>     missing slots, different values for one slot, falling rain totals
+
+The automatic checks: builds, tests on the computer, a scan for locks and endless waits, keys in git.
+The project's source is not changed by them. Last line: PASS or FAIL.
+
+By hand, from the AIO9_5.0 folder:
+  bash .claude/skills/esp32-test/scripts/test_all.sh quick|full
+  python3 .claude/skills/esp32-test/scripts/data_check.py <file or folder>

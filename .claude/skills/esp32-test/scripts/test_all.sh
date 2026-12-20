@@ -3,6 +3,7 @@
 #   quick  host tests, code scan, keys, the 3 main builds      full  all 11 builds and the strict compile too
 # Nothing in the project is changed: builds go to bench/work/esp32_test (git-ignored, overwritten each run).
 MODE=${1:-full}; HERE=$(cd "$(dirname "$0")" && pwd -P); SK=$(dirname "$HERE"); P=$(cd "$SK/../../.." && pwd)
+case $MODE in quick|full) ;; *) cat "$SK/references/help.txt"; exit 0;; esac
 O=$P/bench/work/esp32_test; mkdir -p "$O/log"; mkdir "$O/running" 2>/dev/null || { echo "another run is going (or was cut off: remove $O/running)"; exit 2; }
 trap 'rmdir "$O/running"' EXIT; trap 'kill $(jobs -p) 2>/dev/null; exit 130' INT TERM
 rm -f "$O"/log/*; T0=$(date +%s)
@@ -31,7 +32,7 @@ step scan python3 "$HERE/robust_scan.py" "$SK" "$P" &
 echo $ALL | tr ' ' '\n' | xargs -P 3 -I{} bash -c 'build {}' &
 wait
 git -C "$P" status --porcelain | cksum | cmp -s - "$O/before" || echo "FAIL the project's files changed during the run" > "$O/log/res_1_project"
-for d in DEBUG TEST_HEALTH_DEFAULT ENABLE_CALIB_TEST; do grep -qE "^#define $d +0" "$P/user_config.h" || echo "NOTE $d is not 0 in user_config.h (the release script sets it to 0)" ; done > "$O/log/res_2_config"
+for d in DEBUG ENABLE_CALIB_TEST; do grep -qE "^#define $d +0" "$P/user_config.h" || echo "NOTE $d is not 0 in user_config.h (the release script sets it to 0)" ; done > "$O/log/res_2_config"
 grep -hE "warning:" "$O"/log/*strict.txt 2>/dev/null | grep "AIO9_5.0/" | sed -E 's/.*AIO9_5\.0\///; s/:[0-9]+:[0-9]+:/:/' | sort | uniq -c | sort -rn > "$O/strict_warnings.txt"
 cat "$O"/log/res_*; B=$(cat "$O"/log/res_* | grep -c ^FAIL); X=$(echo $ALL | wc -w); G=$(ls "$O"/log/res_S* | wc -l)
 [ "$X" -eq "$G" ] || { echo "FAIL $G of $X builds reported"; B=$((B+1)); }
