@@ -2,7 +2,7 @@ ESP32 (AIO9) firmware test
 
   /esp32-test              automatic checks (full), and a review of what changed since the last tested release
   /esp32-test quick        automatic checks only: 3 main builds, about 30 seconds
-  /esp32-test full         before a release: all 11 builds and a strict compile, about 5 minutes;
+  /esp32-test full         before a release: all 11 builds and a strict compile, about 2 minutes;
                           then the whole code reviewed area by area, and every special state checked for a way out
   /esp32-test bench        tests on a real unit that you name: 24 hours untouched, power cut, SIM out, weak battery, updates, keys
   /esp32-test help         this text
