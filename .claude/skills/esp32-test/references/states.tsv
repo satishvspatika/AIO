@@ -1,0 +1,25 @@
+# Every special state this firmware can be in, and what ends it. robust_scan.py checks that both code patterns exist.
+# state <TAB> way in (regex, " && " joins several) <TAB> way out (regex) <TAB> what brings the unit back <TAB> covered by
+GPRS battery low (Survival Mode)	atomic_store_n\(&low_bat_mode_active, true	atomic_store_n\(&low_bat_mode_active, false	records stored, modem off; a normal slot as soon as the voltage is back; a try every 8th slot even when it reads low	gprs_bat
+No registration for 3 h	no_network_rest = true	reg_fail_slots = 0	modem once an hour; registering once ends it; records go with the backlog	review 5; bench B4
+Registered, nothing delivered (outage)	OUTAGE_FULL_EFFORT	last_http_ok_slot	one quick try a slot, full effort hourly; the first delivery ends it	review 5; bench B4
+24 h with nothing delivered	heal_undelivered_slots\+\+	heal_undelivered_slots = 0	one restart a day at most	fault_guard; review 2
+Restarting again and again	fg_boot\(	fg_clear\(	from the 4th restart in a row: 15 min sleep, then one try; a normal sleep ends it	fault_guard
+Clock chip silent or no valid time	clock_rests\+\+	clock_rests = 0	rests 15 min, then 1 h; network time is asked for; a valid read ends it	fault_guard, safe_rtc
+Awake and nothing running	millis\(\) > AWAKE_MAX_MS	AWAKE_KEY_IDLE_MS	restart after 20 min	review 1
+A lock held too long	LOCKUP_REBOOT_MS	busy_since_ms	restart after 14 min (not during an update)	scan LOCK; review 4
+Stopped by the office or SMS	putBool\("muted"	office_item_set && sms_cmd	RESUME by office or SMS, or OFFICE SETTINGS on the keypad; records are kept meanwhile	office_cmd
+New firmware on trial	OTA_CONFIRM_SLOTS	ota_confirm_locked && ota_go_back\(	a delivered record keeps it; 8 slots on the network without one, 20 h in all or 3 crashes: the old one comes back	fault_guard; bench B7
+Update download cut off	putUInt\("have"	OTA_MAX_REFETCH	goes on from where it stopped; a damaged file is fetched again 3 times at most	bench B7
+Server 1 changed, on trial	server1_use_old	server1_first_try	the old server is used until the new one has taken a record	server1
+Office address changed	osrv_note\(	osrv_builtin_turn\(	an address that never answers is dropped once the built-in one does	office_srv
+Office does not answer	office_cmd_misses\+\+	office_cmd_misses = 0	commands wait until an update check or SEND STATUS gets through	office_cmd
+Record the server will not take	\(\*strike_n\)\+\+	backlog_set_aside\(	set aside after 3 refusals (8 without an answer); the rest goes on	v704
+Record written, send cut off	live_mark_set\(	live_mark_recover\(	the next slot queues it	live_mark
+Flash nearly full	SPIFFS\.usedBytes	SPIFFS\.remove	the oldest day file goes, never the current one	review 6
+Flash cannot be mounted	format_failed = 	!spiffs_mounted	3 tries, then one format per restart	review 6
+No SD card	sd_skipped	sd_search_result\(	searched for less often, found again when fitted	sd_search
+Modem or SIM stops answering	diag_consecutive_sim_fails\+\+	modem_cache_clear\(	modem state forgotten and modem powered again; the slot record is kept	review 5; bench B3
+Sensor missing (TWS)	diag_temp_cv = true	diag_temp_cv = false	rescue values, normal again when the sensor answers	review 8; bench B8
+I2C bus held low	recoverI2CBus\(	Wire\.begin\(	clock pulses until the bus is free	review 8
+2G kept after a 4G failure	last_successful_cnmp = 13	last_successful_cnmp = 38 && lte_try_day	4G tried again each day	review 5

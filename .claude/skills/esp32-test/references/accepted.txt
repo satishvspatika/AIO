@@ -1,0 +1,85 @@
+# 2026-12-20: first baseline: lock and wait flags read one by one, all false alarms; TEXT and RESTART places known, not each proven
+# Known when accepted, not proven right. kind, file, function, line
+LOCK-TWICE	gprs_http.ino	send_http_data	send_sms();
+LOCK-TWICE	scheduler.ino	scheduler	if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(15000)) == pdTRUE) {
+LOCK-TWICE	scheduler.ino	scheduler	if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(15000)) == pdTRUE) {
+LOCK-TWICE	scheduler.ino	scheduler	if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(5000)) == pdTRUE) {
+LOCK-TWICE	scheduler.ino	scheduler	xSemaphoreTake(fsMutex, pdMS_TO_TICKS(5000)) == pdTRUE) {
+LOCK-TWICE	scheduler.ino	scheduler	xSemaphoreTake(fsMutex, pdMS_TO_TICKS(5000)) == pdTRUE) {
+RESTART	AIO9_5.0.ino	crash_loop_rest	deep_rest(900);
+RESTART	AIO9_5.0.ino	deep_rest	esp_deep_sleep_start();
+RESTART	AIO9_5.0.ino	loop	ESP.restart();
+RESTART	AIO9_5.0.ino	loop	ESP.restart();
+RESTART	AIO9_5.0.ino	loop	ESP.restart();
+RESTART	AIO9_5.0.ino	setup	ESP.restart();
+RESTART	AIO9_5.0.ino	setup	ESP.restart();
+RESTART	AIO9_5.0.ino	setup	ESP.restart();
+RESTART	AIO9_5.0.ino	setup	deep_rest(900);
+RESTART	AIO9_5.0.ino	setup	deep_rest(900);
+RESTART	global_functions.ino	start_deep_sleep	ESP.restart();
+RESTART	global_functions.ino	start_deep_sleep	esp_deep_sleep_start();
+RESTART	gprs_core.ino	gprs	ESP.restart();
+RESTART	gprs_core.ino	gprs	ESP.restart();
+RESTART	lcdkeypad.ino	lcdkeypad	ESP.restart();
+RESTART	lcdkeypad.ino	lcdkeypad	ESP.restart();
+RESTART	ota_esp.ino	ota_go_back	esp_restart();
+RESTART	ota_esp.ino	ota_install	ESP.restart();
+RESTART	rtcRead.ino	clock_rest	deep_rest(secs);
+RESTART	sd_fw_update.ino	sd_fw_install	ESP.restart();
+RESTART	sd_fw_update.ino	sd_fw_install	Update.abort();
+SPIN	global_functions.ino	pruneFile	while ((c = f.read()) >= 0 && c != '\n') {
+TEXT	AIO9_5.0.ino	setup	if (last_ver[0] == '\0') strcpy(last_ver, FIRMWARE_VERSION);
+TEXT	AIO9_5.0.ino	setup	strcpy(ftp_station, station_name);
+TEXT	AIO9_5.0.ino	setup	strcpy(ftp_station, station_name);
+TEXT	AIO9_5.0.ino	setup	strcpy(ftp_station, station_name);
+TEXT	AIO9_5.0.ino	setup	strcpy(ftp_station, station_name);
+TEXT	AIO9_5.0.ino	setup	strcpy(station_name, t);
+TEXT	AIO9_5.0.ino	setup	strcpy(station_name, t);
+TEXT	AIO9_5.0.ino	setup	strcpy(station_name, t);
+TEXT	AIO9_5.0.ino	setup	strcpy(station_name, temp);
+TEXT	AIO9_5.0.ino	setup	strcpy(t, station_name + 2);
+TEXT	AIO9_5.0.ino	setup	strcpy(t, station_name + 2);
+TEXT	AIO9_5.0.ino	setup	strcpy(t, station_name + 2);
+TEXT	AIO9_5.0.ino	setup	strcpy(temp, station_name + 2);
+TEXT	global_functions.ino	live_mark_recover	strcat(buf, "\r\n");
+TEXT	gprs_core.ino	gprs	strcpy(ui_data[target_fld].bottomRow, sms_ok ? (office_ok ? "SMS+OFFICE OK " : "SMS OK,OFFICE NO")
+TEXT	gprs_health.ino	get_a7672s	strcpy(apn_str, fallback_apns[i]);
+TEXT	gprs_health.ino	get_registration	strcpy(reg_status,
+TEXT	gprs_health.ino	get_registration	strcpy(reg_status, (qreg == 1) ? "GPRS:Home:OK" : "GPRS:Roam:OK");
+TEXT	gprs_health.ino	get_registration	strcpy(reg_status, (r2 == 1) ? "GSM:Home:OK" : "GSM:Roam:OK");
+TEXT	gprs_health.ino	get_registration	strcpy(reg_status, (r4 == 1) ? "LTE:Home:OK" : "LTE:Roam:OK");
+TEXT	gprs_helpers.ino	parse_clbs_response	strcpy(date_out, d_buf);
+TEXT	gprs_helpers.ino	parse_clbs_response	strcpy(time_out, t_buf);
+TEXT	gprs_http.ino	prepare_data_and_send	strcpy(gprs_payload, temp_buf);
+TEXT	gprs_http.ino	prepare_data_and_send	strcpy(stnId, ftp_station);
+TEXT	gprs_http.ino	prepare_data_and_send	strcpy(stnId, ftp_station);
+TEXT	gprs_http.ino	prepare_data_and_send	strcpy(stnId, ftp_station);
+TEXT	gprs_http.ino	queue_slot_record	strcat(line, "\r\n");
+TEXT	gprs_http.ino	send_http_data	strcpy(ui_data[FLD_LAST_LOGGED].bottomRow, last_logged);
+TEXT	gprs_http.ino	server1_first_try	if (sms_payload_with_key(http_data, httpSet[http_no].Key, with_key, sizeof(with_key))) strcpy(http_data, with_
+TEXT	health_day.ino	health_append_codes	if (hs[0]) strcat(hs, ".");
+TEXT	health_day.ino	health_append_codes	strcat(hs, c);
+TEXT	lcdkeypad.ino	draw_current_page	strcpy(last_edit_line0, line0);
+TEXT	lcdkeypad.ino	draw_current_page	strcpy(last_edit_line1, line1);
+TEXT	lcdkeypad.ino	draw_current_page	strcpy(last_edit_line1, line1);
+TEXT	lcdkeypad.ino	draw_current_page	strcpy(line0, wifi_active ? "DISABLE WIFI " : "ENABLE WIFI ");
+TEXT	lcdkeypad.ino	draw_current_page	strcpy(line1, wifi_active ? "ACTIVE " : "PRESS SET ");
+TEXT	lcdkeypad.ino	draw_current_page	strcpy(present_bottomRow, line1);
+TEXT	lcdkeypad.ino	draw_current_page	strcpy(present_bottomRow, line1);
+TEXT	lcdkeypad.ino	draw_current_page	strcpy(present_bottomRow, line1);
+TEXT	lcdkeypad.ino	draw_current_page	strcpy(present_topRow, line0);
+TEXT	lcdkeypad.ino	draw_current_page	strcpy(present_topRow, line0);
+TEXT	lcdkeypad.ino	lcdkeypad	char dt[17]; strcpy(dt, input_buf);
+TEXT	lcdkeypad.ino	lcdkeypad	strcpy(fn, fallback);
+TEXT	lcdkeypad.ino	lcdkeypad	strcpy(ftp_station, station_name);
+TEXT	lcdkeypad.ino	lcdkeypad	strcpy(input_buf, ui_data[FLD_LOG].bottomRow);
+TEXT	lcdkeypad.ino	lcdkeypad	strcpy(input_buf, ui_data[cur_fld_no].bottomRow);
+TEXT	lcdkeypad.ino	lcdkeypad	strcpy(ui_data[cur_fld_no].bottomRow, input_buf);
+TEXT	lcdkeypad.ino	office_item_set	strcpy(ui_data[FLD_OFFICE].topRow, resume ? "RESUME SENDING?" : "USE BUILT-IN?");
+TEXT	lcdkeypad.ino	office_item_show	strcpy(ui_data[FLD_OFFICE].bottomRow, live_post_muted ? "SET TO RESUME" : changed ? "CHANGED: SET" : "BUILT-IN
+TEXT	lcdkeypad.ino	office_item_show	strcpy(ui_data[FLD_OFFICE].topRow, live_post_muted ? "SENDING STOPPED" : "OFFICE SETTINGS");
+TEXT	lcdkeypad.ino	refresh_sensor_data	strcpy(display_ver, UNIT_VER);
+TEXT	scheduler.ino	scheduler	strcpy(store_text, append_text);
+TEXT	scheduler.ino	scheduler	strcpy(store_text, append_text);
+TEXT	sms_remote.ino	cmd_change	if (add) strcpy(nums[free_at], num);
+TEXT	sms_remote.ino	resend_range	strcat(line, "\r\n");

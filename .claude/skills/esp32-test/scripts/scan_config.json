@@ -1,0 +1,5 @@
+{"sources": ["*.ino", "*.h", "*.c"], "skip": [],
+ "take": "\\bxSemaphoreTake(?:Recursive)?\\s*\\(\\s*(\\w+)", "give": "\\bxSemaphoreGive(?:Recursive)?\\s*\\(\\s*(\\w+)",
+ "restart": "\\b(ESP\\.restart|esp_restart|esp_deep_sleep_start|deep_rest|esp_system_abort|abort)\\s*\\(",
+ "kept": ["RTC_(?:DATA|NOINIT)_ATTR(?:\\s+(?:static|volatile|const|unsigned|\\w+_t|bool|int|float|double|char|uint\\w*))+\\s+(\\w+)\\s*(?:\\[|=|;|,)"],
+ "kept_files": ["\"(/[A-Za-z_0-9%.]+\\.(?:txt|doc|bin|tmp|ptr))\""]}

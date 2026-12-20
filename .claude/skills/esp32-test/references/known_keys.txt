@@ -1,0 +1,11 @@
+# <name in secrets.h> <file>: in git since before this check (2026-12-20). An open item for the user, not a clean bill.
+SEC_KS_TWS AIO9_v6.40_Architecture_and_Protocol_Guide.md
+SEC_KS_TWS LPC1768_SIM7600_PORTING_AND_PROTOCOL_GUIDE.md
+SEC_KS_TWS STANDALONE_MODEM_TEST/STANDALONE_MODEM_TEST.ino
+SEC_KS_TWS bench/tests/sms_cmd_test.c
+SEC_KS_TWS generate_word_doc.py
+SEC_KS_ADDON HTTP_FTP_FORMATS.md
+SEC_KS_ADDON LPC1768_SIM7600_PORTING_AND_PROTOCOL_GUIDE.md
+SEC_KS_ADDON generate_test_from_firmware.sh
+SEC_KS_ADDON gprs_helpers.ino
+SEC_KS_ADDON test_complete_transmission.sh
